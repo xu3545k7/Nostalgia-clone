@@ -15,8 +15,9 @@ using UnityEngine.UI;
 /// —— 某些圖形後端下，這一行大字的 TMP mesh 會是空的（見 ResultsScreen 的註解）。
 /// 一位數一格反而把 TMP 那條路唯一的好處（等寬設定）也繞開了。
 ///
-/// **壓印不是投影。** 每個字底下墊一道**紙色**的高光，看起來是壓進紙裡；投影是
-/// 把字放在紙上再打一盞燈。這一頁是一本書，不是一塊看板。
+/// **壓印不是投影。** 字的上緣壓一道暗的、下緣墊一道**紙色**的高光，看起來是壓
+/// 進紙裡；投影是把字放在紙上再打一盞燈。這一頁是一本書，不是一塊看板。整套
+/// （壓痕、紙唇、字裡的漸層）在 <see cref="ScoreInlayEffect"/> 裡一次做完。
 /// </remarks>
 [DisallowMultipleComponent]
 public sealed class ScoreDigitRow : MonoBehaviour
@@ -27,6 +28,7 @@ public sealed class ScoreDigitRow : MonoBehaviour
     private int size = 76;
     private Color ink = Color.black;
     private Color emboss = new Color(1f, 1f, 1f, 0.8f);
+    private Color sheen = new Color(0.93f, 0.79f, 0.47f, 1f);
     private float cell = 62f;
 
     /// <summary>整排數字目前有多寬。底下那條線靠它決定長度。</summary>
@@ -34,12 +36,14 @@ public sealed class ScoreDigitRow : MonoBehaviour
 
     public RectTransform rectTransform => (RectTransform)transform;
 
-    public void Configure(Font font, int fontSize, Color inkColour, Color embossColour, float cellWidth)
+    public void Configure(Font font, int fontSize, Color inkColour, Color embossColour,
+        float cellWidth, Color sheenColour)
     {
         face = font;
         size = Mathf.Max(8, fontSize);
         ink = inkColour;
         emboss = embossColour;
+        sheen = sheenColour;
         this.cell = Mathf.Max(4f, cellWidth);
         for (int i = 0; i < cells.Count; i++) Paint(cells[i]);
         Layout();
@@ -72,11 +76,14 @@ public sealed class ScoreDigitRow : MonoBehaviour
         label.raycastTarget = false;
         Paint(label);
 
-        // 壓印要在字之後加：mesh effect 照元件順序跑，而它做的是把整份 mesh 再
-        // 複製一份墊在後面。
-        var lift = host.AddComponent<Shadow>();
-        lift.effectColor = emboss;
-        lift.effectDistance = new Vector2(0f, -2f);
+        // 壓印、紙唇、字裡的漸層全部在同一個 effect 裡做。
+        //
+        // 原本是一顆 `Shadow`：它只做得出「下面墊一層紙色」那一半。壓進紙裡的
+        // 印子上緣是暗的、下緣才是亮的，少了上面那道，同樣兩層就會讀成「字浮在
+        // 紙上、底下打了一盞燈」。而兩顆 Shadow 疊起來會互相複製（第二顆會把第
+        // 一顆的影子再投影一次），所以合成一個。
+        var inlay = host.AddComponent<ScoreInlayEffect>();
+        inlay.Configure(ink, sheen, emboss, 2f);
         return label;
     }
 
@@ -93,8 +100,8 @@ public sealed class ScoreDigitRow : MonoBehaviour
         label.resizeTextForBestFit = false;
         label.horizontalOverflow = HorizontalWrapMode.Overflow;
         label.verticalOverflow = VerticalWrapMode.Overflow;
-        var lift = label.GetComponent<Shadow>();
-        if (lift != null) lift.effectColor = emboss;
+        var inlay = label.GetComponent<ScoreInlayEffect>();
+        if (inlay != null) inlay.Configure(ink, sheen, emboss, 2f);
     }
 
     /// <summary>把每一格擺到自己的位置：整排以中心對齊。</summary>

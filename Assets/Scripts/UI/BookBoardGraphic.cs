@@ -51,6 +51,18 @@ public sealed class BookBoardGraphic : MaskableGraphic
     /// <summary>How much of the edge is the board's own thickness.</summary>
     private const float Thickness = 0.016f;
 
+    /// <summary>書芯取紋理的尺度比封面大幾倍。</summary>
+    /// <remarks>
+    /// 封面的花樣是**龜裂** —— 漆面老化裂出來的網。一疊紙的斷面不會龜裂。兩
+    /// 邊共用同一張貼圖又同一個尺度的話，同一條裂紋會從封面一路爬過書口，那
+    /// 等於明說這兩塊是同一張畫上去的平面。
+    ///
+    /// 放大取樣之後，書口拿到的是同一張貼圖的**慢變化**（讀起來是積灰不勻，
+    /// 正好是書口該有的東西），裂網則留在封面上。整條書口只有 22 像素寬，放
+    /// 大六倍等於橫跨不到四個貼圖像素 —— 不會有花樣，只有深淺。
+    /// </remarks>
+    private const float LeafGrainStretch = 6f;
+
     private Color leather = new Color(0.17f, 0.075f, 0.045f, 1f);
     private Color field = new Color(0.22f, 0.095f, 0.052f, 1f);
     private Color paper = new Color(0.86f, 0.80f, 0.64f, 1f);
@@ -198,6 +210,13 @@ public sealed class BookBoardGraphic : MaskableGraphic
                 Thickness, 1f - Thickness }
             : new float[0]);
 
+        // 書芯已經先往 vh 裡塞過一批頂點了，封面的三角形必須從那裡接著編號。
+        // 少了這一行，封面的索引會從 0 開始，指到的是**書芯的**頂點：封面等於
+        // 被整個往下挪了「書芯的頂點數 ÷ 一列幾個」那麼多列，上面那幾列根本
+        // 沒畫出來，卡片頂端就露出背景。書芯只有 block > 0 的側寫才有，所以
+        // 攤開的書頁一直都是好的，壞的只有闔起來的那張曲目卡。
+        int start = vh.currentVertCount;
+
         for (int y = 0; y < vs.Length; y++)
         {
             for (int x = 0; x < us.Length; x++)
@@ -218,7 +237,7 @@ public sealed class BookBoardGraphic : MaskableGraphic
         {
             for (int x = 0; x < us.Length - 1; x++)
             {
-                int a = y * stride + x;
+                int a = start + y * stride + x;
                 vh.AddTriangle(a, a + 1, a + stride + 1);
                 vh.AddTriangle(a + stride + 1, a + stride, a);
             }
@@ -262,6 +281,9 @@ public sealed class BookBoardGraphic : MaskableGraphic
         float[] us = Band(du, false);
         float[] vs = Band(dv, true);
 
+        // 書芯目前是第一個畫的，但不要靠這件事：索引一律從現在的頂點數接下去。
+        int start = vh.currentVertCount;
+
         for (int y = 0; y < vs.Length; y++)
         {
             for (int x = 0; x < us.Length; x++)
@@ -270,7 +292,8 @@ public sealed class BookBoardGraphic : MaskableGraphic
                 var vertex = UIVertex.simpleVert;
                 vertex.position = point;
                 vertex.color = Leaf(us[x], vs[y], du, dv);
-                vertex.uv0 = new Vector2(point.x / grainScale, point.y / grainScale);
+                float leafScale = grainScale * LeafGrainStretch;
+                vertex.uv0 = new Vector2(point.x / leafScale, point.y / leafScale);
                 vh.AddVert(vertex);
             }
         }
@@ -280,7 +303,7 @@ public sealed class BookBoardGraphic : MaskableGraphic
         {
             for (int x = 0; x < us.Length - 1; x++)
             {
-                int a = y * stride + x;
+                int a = start + y * stride + x;
                 vh.AddTriangle(a, a + 1, a + stride + 1);
                 vh.AddTriangle(a + stride + 1, a + stride, a);
             }
@@ -294,9 +317,15 @@ public sealed class BookBoardGraphic : MaskableGraphic
         float across = Mathf.Clamp01(Mathf.Max((u - (1f - du)) / du, (dv - v) / dv));
 
         // 和邊平行的細紋，就是一張一張紙的斷面。頻率高、振幅小 —— 紙疊看起來
-        // 是「有紋理的一條」，不是「幾塊拼起來的」。
+        // 是「有紋理的一條」，不是「幾塊拼起來的」。11 個半週期橫跨 18 個取樣
+        // 點，一個週期分到 3.3 個樣本，剛好撐得住。
         float leaf = Mathf.Sin(across * Mathf.PI * 11f) * 0.5f + 0.5f;
-        float dust = Mathf.Sin(across * Mathf.PI * 37f + u * 90f) * 0.5f + 0.5f;
+        // 灰塵沿著書口的**長邊**深淺不一，不是另一組更細的橫紋。原本是
+        // `sin(across*π*37)`：橫跨書口 18.5 個週期，而那個方向只有 18 個取樣
+        // 點 —— 一個週期分不到一個樣本，在 Nyquist 之下，畫出來的不是灰塵是
+        // 取樣的亂數。沿長邊 2.9 個週期、每個週期十幾個樣本，才是看得出來的
+        // 「這一段比較髒」。
+        float dust = Mathf.Sin(u * 18f) * 0.5f + 0.5f;
 
         // 書口是一塊亮的實體，不是一條暗邊。它之所以讀得出來是在封面「底下」，
         // 靠的是接縫那道影子，不是靠整條壓暗 —— 整條壓暗只會變成畫在封面外面
@@ -376,12 +405,20 @@ public sealed class BookBoardGraphic : MaskableGraphic
             float round = u / SpineEdge;
             if (wrapper)
             {
-                // 摺過去的紙背：沒有圓背，只有一道摺線和它兩側的明暗。整條都
-                // 比封面暗 —— 畫亮的話，書背那一側會比書口還顯眼，看起來像紙
-                // 長在錯的一邊。
+                // 摺過去的紙背：沒有圓背，只有一道摺和它兩側的明暗。整條都比封
+                // 面暗 —— 畫亮的話，書背那一側會比書口還顯眼，看起來像紙長在錯
+                // 的一邊。
+                //
+                // **摺脊是受光的。** 原本整條摺線是一道暗痕，那讀起來是書背裂開
+                // 了，不是一張紙折過去 —— 紙在摺線上是一條**凸**的稜，稜頂正對
+                // 著光，暗的是它兩側彎下去、背著光的那兩段。和書頁訂口那道反光
+                // 是同一個道理，只是方向相反。
                 float crease = Mathf.Abs(round - 0.62f);
-                colour = Color.Lerp(leather * 0.62f, leather * 0.94f, Mathf.Clamp01(round));
-                colour = Color.Lerp(colour, colour * 0.6f, Mathf.Clamp01(1f - crease / 0.16f));
+                colour = Color.Lerp(leather * 0.56f, leather * 0.90f, Mathf.Clamp01(round));
+                float apex = Mathf.Clamp01(1f - crease / 0.22f);
+                colour = Color.Lerp(colour, colour * 1.42f, apex * apex * 0.85f);
+                float flank = Mathf.Clamp01(1f - Mathf.Abs(crease - 0.30f) / 0.16f);
+                colour = Color.Lerp(colour, colour * 0.60f, flank * 0.85f);
             }
             else
             {

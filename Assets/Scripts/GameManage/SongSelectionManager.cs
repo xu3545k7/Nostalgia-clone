@@ -165,6 +165,11 @@ public class SongSelectionManager : MonoBehaviour
         /// Null for every ordinary song. See EnsurePreviewOverrideClip.
         /// </summary>
         public AudioClip previewOverrideClip;
+        /// <summary>
+        /// 上面那個 clip 要從哪裡載。曲庫的歌是非同步載入的，所以「要播哪個檔」
+        /// 和「檔案已經在記憶體裡」是兩個時間點，得分兩個欄位存。
+        /// </summary>
+        public string previewOverridePath;
         public bool previewOverrideChecked;
         public Button selectButton;
         public TextMeshProUGUI label;
@@ -328,7 +333,8 @@ public class SongSelectionManager : MonoBehaviour
         carouselInitialized && selectionPanel != null && selectionPanel.activeInHierarchy &&
         !difficultyLaunchInProgress && !carouselTransitioning && !settingsGameplayPreviewRunning &&
         !(ChartOverviewViewer.Instance != null && ChartOverviewViewer.Instance.IsOpen) &&
-        !SongScoreBookOverlay.IsOpen && !SyllabusBookOverlay.IsOpen;
+        !SongScoreBookOverlay.IsOpen && !SyllabusBookOverlay.IsOpen &&
+        !RatingDetailOverlay.IsOpen;
 
     /// <summary>分類選單（抽屜）現在拉下來了嗎。</summary>
     public bool CategoryMenuOpen => groupingBar.IsBuilt && groupingBar.IsPopupOpen;
@@ -349,6 +355,13 @@ public class SongSelectionManager : MonoBehaviour
 
     /// <summary>鍵盤捲動。和滾輪走同一條路，所以慣性與吸附完全一致。</summary>
     public void NudgeFromKeyboard(int steps) => NudgeCarousel(steps);
+
+    /// <summary>鍵盤：演奏會 ↔ 練習。走的是畫面上那顆開關同一條路。</summary>
+    /// <remarks>
+    /// 不另外寫一份邏輯：鎖住的教學曲要發出那一聲悶響、切回練習要把練習室打開，
+    /// 這些都在 <see cref="ToggleRecitalMode"/> 裡，複製一份遲早會長歪。
+    /// </remarks>
+    public void ToggleRecitalFromKeyboard() => ToggleRecitalMode();
 
     /// <summary>鍵盤確認：選中現在停在中央的那一首。</summary>
     public void ConfirmFromKeyboard()
@@ -818,8 +831,12 @@ public class SongSelectionManager : MonoBehaviour
             // 一個套著另一個，所以從截圖上分不出來；分辨的方法是量外框：布 960 寬、
             // 兩側有 7 寬的金立框，槽只有 640 寬而且沒有金框。
             Image background = rootObject.GetComponent<Image>();
+            // gain 從 3.5 改 4.5：紙場的雲收小之後整場的 sd 從 0.0214 掉到 0.0172
+            // （見 ClassicalBookUITheme 的 cloud 註解），這塊板上的紋路跟著從 3.87
+            // 級掉到 3.11 級 —— 深色面低於 4 級就只剩 dither。4.5 補回 4.00 級，
+            // 零 clip。
             ClassicalBookUITheme.ApplyDarkSurface(background,
-                new Color(0.13f, 0.055f, 0.028f, 0.97f), ClassicalBookUITheme.Surface.Paper, 3.5f);
+                new Color(0.13f, 0.055f, 0.028f, 0.97f), ClassicalBookUITheme.Surface.Paper, 4.5f);
             // 金框拿掉 —— 一圈金線是「這塊會動」的訊號，而這一塊是顯示器。改成凹
             // 槽：上緣一條暗線是內陰影，下緣一條亮線是槽底受光，所以它讀起來是挖
             // 進去的，不是浮上來的。
@@ -2718,31 +2735,113 @@ public class SongSelectionManager : MonoBehaviour
     /// up once and cached; a song that does not follow the convention simply
     /// finds nothing and behaves as before.
     /// </remarks>
+    /// <summary>
+    /// 選曲畫面實際要播的那個 clip。被頂替的歌就是頂替的那一個，而且**不會**退回
+    /// 無聲軌 —— 退回去就是播一段靜音，和壞掉沒有區別。
+    /// </summary>
+    private static AudioClip PreviewClipFor(SongOption option)
+    {
+        if (option == null) return null;
+        return string.IsNullOrEmpty(option.previewOverridePath)
+            ? option.audioClip : option.previewOverrideClip;
+    }
+
     private void EnsurePreviewOverrideClip(SongOption option)
     {
-        const string SilentSuffix = "_silent";
         if (option.previewOverrideChecked) return;
         option.previewOverrideChecked = true;
 
         if (!option.noBackgroundMusic) return;
-        string path = option.audioResourcePath;
-        if (string.IsNullOrWhiteSpace(path)) return;
+        if (string.IsNullOrWhiteSpace(option.audioResourcePath)) return;
 
-        // 兩條路。有真錄音的走第一條；完全沒有錄音的曲子（整個資料夾只有一份
-        // 全零的 wav）由 qt_editor/render_song_preview.py 從譜面本身合出一段
-        // <name>_preview.wav，用的就是遊戲合成這首歌時會播的同一批取樣。
-        if (path.EndsWith(SilentSuffix, System.StringComparison.OrdinalIgnoreCase))
+        foreach (string candidate in PreviewOverrideCandidates(option.audioResourcePath))
         {
-            string audible = path.Substring(0, path.Length - SilentSuffix.Length);
-            option.previewOverrideClip = LoadAudioClip(audible, option.displayName + " (Preview)");
+            if (_audioCache.TryGetValue(candidate, out var cached) && cached != null)
+            {
+                option.previewOverridePath = candidate;
+                option.previewOverrideClip = cached;
+                break;
+            }
+
+            // 曲庫的歌不能在這裡載 —— LoadAudioClip 對 external:// 一律回 null
+            // （那條路走 UnityWebRequest，是非同步的）。所以這裡只確定「要播哪個
+            // 檔」，載入留給 LoadFocusedPreviewAfterAnimation。
+            if (ExternalSongLibrary.ToLocalPath(candidate) != null)
+            {
+                option.previewOverridePath = candidate;
+                break;
+            }
+
+            AudioClip clip = LoadAudioClip(candidate, option.displayName + " (Preview)");
+            if (clip != null)
+            {
+                option.previewOverridePath = candidate;
+                option.previewOverrideClip = clip;
+                break;
+            }
         }
 
-        if (option.previewOverrideClip == null)
-            option.previewOverrideClip = LoadAudioClip(path + "_preview", option.displayName + " (Preview)");
-
-        if (option.previewOverrideClip != null)
-            BuildLogger.Log($"SongSelectionManager: '{option.displayName}' is keysound-only; previewing '{option.previewOverrideClip.name}'.");
+        if (!string.IsNullOrEmpty(option.previewOverridePath))
+            BuildLogger.Log($"SongSelectionManager: '{option.displayName}' is keysound-only; previewing '{option.previewOverridePath}'.");
     }
+
+    /// <summary>可以頂替無聲軌的檔案，依優先順序；不存在的不會出現在裡面。</summary>
+    /// <remarks>
+    /// **副檔名在路徑中間。** 曲庫的歌，audioResourcePath 被
+    /// <see cref="ExternalSongLibrary"/> 改寫成 external://&lt;絕對路徑&gt;，而且
+    /// **帶副檔名**（見 ExternalSongLibrary.ResolveAsset）。在後面直接接
+    /// _preview 會得到「Flower Dance.wav_preview」，而 _silent 結尾的判斷也永遠
+    /// 是 false ——「X.wav」不以「_silent」結尾。這就是這個機制寫好之後在曲庫的歌
+    /// 上從來沒生效過的原因：兩條路都是靜靜地落空，沒有任何訊息。
+    ///
+    /// 所以外部檔案要**脫掉副檔名、找到真檔案、再把副檔名接回來**，而且用磁碟上
+    /// 實際存在的那一個，不是猜的。Resources 的路徑不帶副檔名，照原本的接法。
+    /// </remarks>
+    private static IEnumerable<string> PreviewOverrideCandidates(string silentPath)
+    {
+        const string SilentSuffix = "_silent";
+        const string PreviewSuffix = "_preview";
+
+        string local = ExternalSongLibrary.ToLocalPath(silentPath);
+        if (local == null)
+        {
+            if (silentPath.EndsWith(SilentSuffix, StringComparison.OrdinalIgnoreCase))
+                yield return silentPath.Substring(0, silentPath.Length - SilentSuffix.Length);
+            yield return silentPath + PreviewSuffix;
+            yield break;
+        }
+
+        string directory = Path.GetDirectoryName(local);
+        string stem = Path.GetFileNameWithoutExtension(local);
+        if (string.IsNullOrEmpty(directory) || string.IsNullOrEmpty(stem)) yield break;
+
+        // 有真錄音的走第一條：X_silent 旁邊的 X。
+        if (stem.EndsWith(SilentSuffix, StringComparison.OrdinalIgnoreCase))
+        {
+            string audible = FindAudioBeside(directory, stem.Substring(0, stem.Length - SilentSuffix.Length));
+            if (audible != null) yield return ExternalSongLibrary.ExternalPrefix + audible;
+        }
+
+        // 完全沒有錄音的（整個資料夾只有一份全零的 wav）由
+        // qt_editor/render_song_preview.py 從譜面本身合出一段 <name>_preview.wav，
+        // 用的就是遊戲合成這首歌時會播的同一批取樣。
+        string rendered = FindAudioBeside(directory, stem + PreviewSuffix);
+        if (rendered != null) yield return ExternalSongLibrary.ExternalPrefix + rendered;
+    }
+
+    /// <summary>副檔名由磁碟決定。順序和 ExternalSongLibrary.AudioExtensions 一致。</summary>
+    private static string FindAudioBeside(string directory, string stem)
+    {
+        foreach (string extension in PreviewAudioExtensions)
+        {
+            string candidate = Path.Combine(directory, stem + extension);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    private static readonly string[] PreviewAudioExtensions =
+        { ".ogg", ".wav", ".mp3", ".aiff", ".aif" };
 
     private bool ShouldPlayPianoLayer(SongOption option)
     {
@@ -2863,6 +2962,15 @@ public class SongSelectionManager : MonoBehaviour
         // 全部來自打鍵音，但選歌畫面沒有人在打鍵，照原本的流程會直接靜音 ——
         // 「這首歌沒有預覽」和「這首歌壞了」在玩家那裡是同一件事。改成把鋼琴軌
         // 當主軌播，音量也跟著鋼琴走。
+        // 頂替的檔還在路上的時候不要先播無聲軌：那是「先放一秒鐘的靜音再從頭
+        // 開始」，而且響度校正會先對著一條全零的軌量一次（Player.log 裡的
+        // 「only 0 windows above the silence floor」就是這個）。
+        if (option.previewOverrideClip == null && !string.IsNullOrEmpty(option.previewOverridePath))
+        {
+            StopPreviewAudio();
+            return;
+        }
+
         AudioClip mainClip = option.previewOverrideClip != null ? option.previewOverrideClip : option.audioClip;
         float mainVolume = musicVolume;
         bool substituted = option.previewOverrideClip != null;
@@ -3173,6 +3281,11 @@ public class SongSelectionManager : MonoBehaviour
                 ExternalSongLibrary.ToLocalPath(option.pianoAudioResourcePath) != null)
                 option.pianoAudioClip = null;
 
+            // 路徑留著（那是「要播哪個檔」，不會變），只忘掉手上這一份。
+            if (option.previewOverrideClip == clip &&
+                ExternalSongLibrary.ToLocalPath(option.previewOverridePath) != null)
+                option.previewOverrideClip = null;
+
             if (option.difficultyVariants == null) continue;
             for (int variantIndex = 0; variantIndex < option.difficultyVariants.Count; variantIndex++)
             {
@@ -3186,6 +3299,10 @@ public class SongSelectionManager : MonoBehaviour
                 if (variant.pianoAudioClip == clip &&
                     ExternalSongLibrary.ToLocalPath(variant.pianoAudioResourcePath) != null)
                     variant.pianoAudioClip = null;
+
+                if (variant.previewOverrideClip == clip &&
+                    ExternalSongLibrary.ToLocalPath(variant.previewOverridePath) != null)
+                    variant.previewOverrideClip = null;
             }
         }
     }
@@ -3212,7 +3329,9 @@ public class SongSelectionManager : MonoBehaviour
 
         int clampedIndex = Mathf.Clamp(currentIndex, 0, songOptions.Count - 1);
         SongOption option = songOptions[clampedIndex];
-        if (restart || option?.audioClip == null || option.audioClip.loadState != AudioDataLoadState.Loaded)
+        EnsureOptionClips(option);
+        AudioClip ready = PreviewClipFor(option);
+        if (restart || ready == null || ready.loadState != AudioDataLoadState.Loaded)
         {
             BeginCarouselAudioLoadAfterAnimation();
             return;
@@ -3855,13 +3974,18 @@ public class SongSelectionManager : MonoBehaviour
         SongOption option = songOptions[GetWrappedIndex(requestedIndex)];
         EnsureOptionClips(option);
 
-        AudioClip mainClip = option != null ? option.audioClip : null;
+        // 被頂替的歌載的是頂替的那個檔。無聲軌載進來沒有用，而它正好是這些歌裡
+        // 最大的那個檔（一首四分鐘的歌約 4MB 的零）。
+        bool overriding = option != null && !string.IsNullOrEmpty(option.previewOverridePath);
+        string previewPath = overriding ? option.previewOverridePath : option?.audioResourcePath;
+        AudioClip mainClip = PreviewClipFor(option);
         if (option != null && mainClip == null &&
-            ExternalSongLibrary.ToLocalPath(option.audioResourcePath) != null)
+            ExternalSongLibrary.ToLocalPath(previewPath) != null)
         {
-            yield return PreloadClipAsync(option.audioResourcePath, clip =>
+            yield return PreloadClipAsync(previewPath, clip =>
             {
-                if (option != null) option.audioClip = clip;
+                if (option == null) return;
+                if (overriding) option.previewOverrideClip = clip; else option.audioClip = clip;
                 mainClip = clip;
             });
 
@@ -3882,7 +4006,7 @@ public class SongSelectionManager : MonoBehaviour
             if (!loadStarted && mainClip.loadState != AudioDataLoadState.Loading &&
                 mainClip.loadState != AudioDataLoadState.Loaded)
             {
-                Debug.LogError($"[SongSelectionManager] Preview audio load could not start: path='{option.audioResourcePath}' clip='{mainClip.name}' state={mainClip.loadState}");
+                Debug.LogError($"[SongSelectionManager] Preview audio load could not start: path='{previewPath}' clip='{mainClip.name}' state={mainClip.loadState}");
             }
             while (mainClip.loadState == AudioDataLoadState.Loading)
             {
@@ -3895,11 +4019,11 @@ public class SongSelectionManager : MonoBehaviour
             }
             if (mainClip.loadState != AudioDataLoadState.Loaded)
             {
-                Debug.LogError($"[SongSelectionManager] Preview audio failed to load: path='{option.audioResourcePath}' clip='{mainClip.name}' state={mainClip.loadState}");
+                Debug.LogError($"[SongSelectionManager] Preview audio failed to load: path='{previewPath}' clip='{mainClip.name}' state={mainClip.loadState}");
             }
             else
             {
-                Debug.Log($"[SongSelectionManager] Preview audio loaded: path='{option.audioResourcePath}' clip='{mainClip.name}' length={mainClip.length:0.###}s");
+                Debug.Log($"[SongSelectionManager] Preview audio loaded: path='{previewPath}' clip='{mainClip.name}' length={mainClip.length:0.###}s");
             }
         }
 
@@ -4554,6 +4678,20 @@ public class SongSelectionManager : MonoBehaviour
                 opt.pianoAudioClip = clip;
             }
         });
+
+        // 被頂替的歌，預先暖的要是頂替的那個檔；只暖無聲軌的話，每次轉到它都還
+        // 得現抓一次試聽。
+        EnsurePreviewOverrideClip(opt);
+        if (!string.IsNullOrEmpty(opt.previewOverridePath) && opt.previewOverrideClip == null)
+        {
+            PreloadClip(opt.previewOverridePath, clip =>
+            {
+                if (opt != null && clip != null && opt.previewOverrideClip == null)
+                {
+                    opt.previewOverrideClip = clip;
+                }
+            });
+        }
     }
 
     private void PreloadClip(string resourcePath, Action<AudioClip> onLoaded)

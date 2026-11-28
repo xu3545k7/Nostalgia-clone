@@ -29,7 +29,20 @@ public sealed class SongBookDressing : MonoBehaviour
 {
     private const string GildingName = "~BookGilding";
     private const string BandName = "~SpineBand";
+    private const string ShadowName = "~BookShadow";
     private const int MaxBands = 6;
+
+    /// <summary>字盤比外框暗幾成。</summary>
+    /// <remarks>
+    /// 字盤是**壓進去**的一塊，所以它接到的光比外框少。原本的 <c>BareField</c>
+    /// 反而比 <c>BareLeather</c> **亮**（那是凸出來的板子，不是凹進去的字盤），
+    /// 而且兩個都要往同一個洗過的難度色靠 —— 洗完之後兩者差不到三個色階，中央
+    /// 那一塊根本沉不下去，整張封面就是一塊平的色塊，只剩一圈三像素的壓痕。
+    /// </remarks>
+    private const float FieldSink = 0.86f;
+
+    /// <summary>接觸陰影的柔邊有多寬（版面單位）。</summary>
+    private const float ShadowSoftness = 30f;
 
     /// <summary>The straight-edged pieces the curved board takes over from.</summary>
     private static readonly string[] Superseded =
@@ -42,13 +55,13 @@ public sealed class SongBookDressing : MonoBehaviour
 
     /// <summary>The board colour before any difficulty is put on it.</summary>
     private static readonly Color BareLeather = new Color(0.235f, 0.175f, 0.145f, 1f);
-    private static readonly Color BareField = new Color(0.265f, 0.200f, 0.165f, 1f);
     private static readonly Color BarePaper = new Color(0.84f, 0.78f, 0.62f, 1f);
 
     private SongBookGildingGraphic gilding;
     private BookBoardGraphic board;
     private readonly List<Image> spineBands = new List<Image>(MaxBands);
     private bool wired;
+    private bool measured;
 
     public static SongBookDressing Attach(RectTransform card)
     {
@@ -72,7 +85,11 @@ public sealed class SongBookDressing : MonoBehaviour
 
         BuildSpineBands(card);
         BuildBoard(card);
+        // 順序有意義：磨損要插在板子**後面**一個位置（AgedPaperGraphic.Attach
+        // 的 behindIndex = 1），影子則要排到最前面。先放影子的話，磨損就會被插
+        // 到影子和板子中間，整層畫在板子底下、完全看不到。
         BuildWear(card);
+        BuildShadow(card);
         BuildGilding(card);
     }
 
@@ -136,11 +153,55 @@ public sealed class SongBookDressing : MonoBehaviour
         // 紙以後那個顏色比封面還亮 —— 四邊等於各描了一圈光暈，書口那條紙就
         // 淹沒在裡面，看起來像紙長在書背那一側、又沒接上。紙封面的髒是灰塵和
         // 手汗，那是暗的。
-        wear.Stain = new Color(0.10f, 0.075f, 0.065f, 1f);
+        //
+        // 但也不能是黑的。這個值本來是 (0.10, 0.075, 0.065)，而當時
+        // `AgedPaperGraphic` 會再把它往鏽紅色拉最多 55% —— 畫出來的平均是
+        // (0.196, 0.120, 0.075)。現在色相由「它是怎麼髒的」決定，純邊角拿到的
+        // 就是這個顏色本身，於是邊角一口氣暗了 39%，左上角變成一塊黑斑。這裡
+        // 直接寫成當年實際畫出來的那個顏色。
+        wear.Stain = new Color(0.19f, 0.125f, 0.085f, 1f);
         wear.Strength = 0.62f;
         wear.EdgeDepth = 0.05f;
         wear.Mottle = 0.30f;
         wear.Foxing = 0;
+    }
+
+    /// <summary>卡片底下的接觸陰影。</summary>
+    /// <remarks>
+    /// 這張卡本來**沒有影子**。<see cref="ClassicalBookUITheme.StyleCard"/> 給過
+    /// 一個 uGUI 的 <c>Shadow</c>，但 <see cref="BookBoardGraphic.Attach"/> 會把
+    /// 它關掉 —— 那個元件複製的是面板那張四方形的 quad，擺在一本有弧度的書後面
+    /// 就是一塊露出來的直角。關掉是對的，但沒有人把影子補回來，於是架上那三本
+    /// 書是浮著的。一個東西沒有影子，眼睛讀到的就是「貼上去的」。
+    ///
+    /// 柔邊九宮格沒有這個問題：形狀本身圓角、邊是漸層的，書的輪廓藏得進去。
+    /// rect 要比卡片大「柔邊寬度」各一份，形狀的邊才會落在卡片邊上（見
+    /// <see cref="SettingsUiKit.ApplySoftEdge"/>）；這裡再往內收 5，讓影子的硬
+    /// 芯稍微躲在書底下。
+    ///
+    /// 用錨點拉伸而不是寫死 sizeDelta：卡片的尺寸是場景給的，而且
+    /// <c>SongSelectionManager</c> 會把三個卡槽對齊成同一個大小。
+    /// </remarks>
+    private void BuildShadow(RectTransform card)
+    {
+        if (card.Find(ShadowName) != null) return;
+
+        var shadowObject = new GameObject(ShadowName, typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(Image));
+        shadowObject.layer = card.gameObject.layer;
+        RectTransform rect = shadowObject.GetComponent<RectTransform>();
+        rect.SetParent(card, false);
+        rect.anchorMin = Vector2.zero;
+        rect.anchorMax = Vector2.one;
+        // 光從左上來，所以影子往右下落。外擴量裡已經把位移算進去了。
+        const float spread = ShadowSoftness - 5f;
+        rect.offsetMin = new Vector2(-spread + 12f, -spread - 16f);
+        rect.offsetMax = new Vector2(spread + 12f, spread - 16f);
+
+        Image image = shadowObject.GetComponent<Image>();
+        image.color = new Color(0f, 0f, 0f, 0.5f);
+        SettingsUiKit.ApplySoftEdge(image, SettingsUiKit.SoftBlobSprite(), ShadowSoftness);
+        rect.SetAsFirstSibling();
     }
 
     private void BuildGilding(RectTransform card)
@@ -172,6 +233,100 @@ public sealed class SongBookDressing : MonoBehaviour
     }
 
     /// <summary>
+    /// 一次性回報：這張卡上有哪些該關的東西是開著的。
+    /// </summary>
+    /// <remarks>
+    /// 留著是因為 <see cref="Suppress"/> 補的是一個**順序**問題，而順序很容易
+    /// 在別人改初始化流程時再壞一次。印出來的清單應該是空的；不是空的就表示
+    /// StyleCard 又跑在裝幀後面了。
+    /// </remarks>
+    private void Report(string hidden)
+    {
+        if (measured) return;
+        measured = true;
+        if (string.IsNullOrEmpty(hidden)) return;
+        Debug.Log("[SongBookDressing] " + name + " 關掉了後來才被建出來的舊部件：" + hidden);
+    }
+
+    /// <summary>
+    /// Hides the straight-edged pieces the curved board takes over from, and
+    /// puts the layers back in drawing order.
+    /// </summary>
+    /// <remarks>
+    /// **Why this runs on every refresh and not once in <see cref="Wire"/>.**
+    /// It used to run once, at wiring time -- and found nothing to hide,
+    /// because at that moment none of those pieces existed yet.
+    /// <c>SongSelectionManager.Start</c> builds the carousel contents (which is
+    /// what wires this) about forty lines before it calls
+    /// <c>ClassicalBookUITheme.StyleCard</c>, and StyleCard is what creates
+    /// <c>CardScoreBackground</c>, the page edges, the rails and the inner
+    /// border. So every one of them was created *after* the only pass that
+    /// would have switched it off, and most of them were appended after the
+    /// gilding -- which in uGUI means drawn on top of the book.
+    ///
+    /// StyleCard also puts back the three things
+    /// <see cref="BookBoardGraphic.Attach"/> had switched off on the card
+    /// itself: its flat Image, its Outline and its Shadow. The last two are
+    /// mesh effects on that Image, so they are square copies of a square quad
+    /// sitting under a book with curved, mitred corners -- which is what the
+    /// player was seeing in the top right.
+    ///
+    /// Re-asserting costs nothing (every branch is guarded on already being in
+    /// the wanted state) and it no longer matters who runs first.
+    /// </remarks>
+    private void Suppress()
+    {
+        RectTransform card = transform as RectTransform;
+        if (card == null) return;
+
+        var found = new System.Text.StringBuilder();
+        for (int i = 0; i < Superseded.Length; i++)
+        {
+            Transform part = card.Find(Superseded[i]);
+            if (part == null || !part.gameObject.activeSelf) continue;
+            part.gameObject.SetActive(false);
+            if (found.Length > 0) found.Append(", ");
+            found.Append(Superseded[i]);
+        }
+
+        Image quad = card.GetComponent<Image>();
+        if (quad != null && quad.color.a > 0f)
+        {
+            Color hidden = quad.color;
+            hidden.a = 0f;
+            quad.color = hidden;
+            if (found.Length > 0) found.Append(", ");
+            found.Append("Image");
+        }
+        Outline outline = card.GetComponent<Outline>();
+        if (outline != null && outline.enabled)
+        {
+            outline.enabled = false;
+            if (found.Length > 0) found.Append(", ");
+            found.Append("Outline");
+        }
+        Shadow[] effects = card.GetComponents<Shadow>();
+        for (int i = 0; i < effects.Length; i++)
+        {
+            if (effects[i] is Outline || !effects[i].enabled) continue;
+            effects[i].enabled = false;
+            if (found.Length > 0) found.Append(", ");
+            found.Append("Shadow");
+        }
+        Report(found.ToString());
+
+        // 影子在最底下，板子、磨損接著，金線最上面。StyleCard 後來加的那些子
+        // 物件會排在金線後面，不重新排一次就會蓋在整本書上面。
+        if (board != null) board.rectTransform.SetSiblingIndex(0);
+        Transform contact = card.Find(ShadowName);
+        if (contact != null) contact.SetAsFirstSibling();
+        AgedPaperGraphic wear = GetComponentInChildren<AgedPaperGraphic>(true);
+        if (wear != null && board != null)
+            wear.rectTransform.SetSiblingIndex(board.rectTransform.GetSiblingIndex() + 1);
+        if (gilding != null) gilding.rectTransform.SetAsLastSibling();
+    }
+
+    /// <summary>
     /// Puts the whole volume into one difficulty's colours and ornament level.
     /// </summary>
     /// <param name="colour">The difficulty's own colour.</param>
@@ -179,6 +334,8 @@ public sealed class SongBookDressing : MonoBehaviour
     /// <param name="present">False for an empty carousel slot: strip it back.</param>
     public void Show(Color colour, int rank, bool present)
     {
+        Suppress();
+
         if (gilding != null)
         {
             gilding.Blank = !present;
@@ -191,7 +348,8 @@ public sealed class SongBookDressing : MonoBehaviour
 
         if (!present)
         {
-            if (board != null) board.Set(BareLeather, BareField, BarePaper, ClassicalBookUITheme.Gold);
+            if (board != null) board.Set(BareLeather, BareLeather * FieldSink, BarePaper,
+                ClassicalBookUITheme.Gold);
             for (int i = 0; i < spineBands.Count; i++)
                 if (spineBands[i] != null) spineBands[i].gameObject.SetActive(false);
             return;
@@ -204,7 +362,9 @@ public sealed class SongBookDressing : MonoBehaviour
         // 體還是暗的。
         Color washed = Wash(colour);
         Color leather = Color.Lerp(BareLeather, washed, 0.62f);
-        Color field = Color.Lerp(BareField, washed, 0.52f);
+        // 字盤跟著外框走，只是暗一階（見 FieldSink）—— 另外調一個顏色的話，洗
+        // 過的難度色一變，兩塊的關係就跟著變，有的難度看得出凹、有的看不出。
+        Color field = leather * FieldSink;
         // 紙不染色。書口是紙，紙就是紙的顏色 —— 這也是整張卡上唯一的亮部。
         if (board != null) board.Set(leather, field, BarePaper, gilt);
 

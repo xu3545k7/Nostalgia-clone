@@ -233,9 +233,13 @@ public sealed class SelectionRail : MonoBehaviour
         Place(chevron.rectTransform, new Vector2(1f, 0.5f), new Vector2(-20f, 1f),
             new Vector2(30f, 34f));
 
-        // 分析頁還沒做。現在按下去只出一聲 —— 不接任何東西的按鈕比沒有按鈕糟，但
-        // 這一條同時是「你目前幾分」的顯示，所以它留著，按鈕的行為等分析頁。
-        strip.onClick.AddListener(UiSfx.Denied);
+        // 點進去就是同一個數字的明細：四項各一條尺（左頁）和最近八局（右頁）。
+        // 聲音和左下那條檢定對齊 —— 兩條並排的入口不該一個有聲一個沒聲。
+        strip.onClick.AddListener(() =>
+        {
+            UiSfx.Open();
+            RatingDetailOverlay.Open();
+        });
     }
 
     /// <summary>

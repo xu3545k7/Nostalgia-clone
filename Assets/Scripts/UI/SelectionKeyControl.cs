@@ -43,14 +43,31 @@ public sealed class SelectionKeyControl : MonoBehaviour
     ///
     /// 代價是往右滑奏的最後三個鍵不前進。已經滑到底的人不差那三格。
     /// </remarks>
-    private const int SettingsZoneFirstKey = 25;
+    private const int SettingsZoneFirstKey = 26;
 
     /// <summary>最左邊幾個鍵專門給「分類」。</summary>
     /// <remarks>
     /// 和右邊的設定區塊對稱，連「要長按」的理由也一樣：**往左滑奏滑到底就會停在
     /// 這裡**，而滑到底是正常操作。長按把「掃過去」和「停在那裡」分開。
     /// </remarks>
-    private const int CategoryZoneLastKey = 2;
+    private const int CategoryZoneLastKey = 1;
+
+    /// <summary>中間偏右的一小塊：演奏會 ↔ 練習。</summary>
+    /// <remarks>
+    /// **為什麼要有自己的位置，不藏在設定裡。** 這是選曲畫面上改得最勤的一個開關
+    /// （畫面右上那顆按鈕就是它），而從設定裡翻出來要長按、進清單、再找一項 ——
+    /// 滑鼠一下就按得到的東西，用琴要走四步，那等於沒有。
+    ///
+    /// **為什麼是按一下不是長按。** 兩端的區塊非長按不可，因為滑奏會掃到底；中間
+    /// 這一塊在滑奏途中，而滑奏的第一下就會讓轉盤進入轉場，之後整串音都被
+    /// <c>AcceptsKeyboardNavigation</c> 擋著 —— 掃過去不會順手切掉模式。
+    ///
+    /// **為什麼借設定那個酒紅色。** 它和「決定」貼在一起，同一個金色會讓兩塊看起來
+    /// 是一塊。而且它做的事和設定、返回是同一種：**換一個地方**，不是在這個地方
+    /// 做決定。
+    /// </remarks>
+    private const int ModeZoneFirstKey = 16;
+    private const int ModeZoneLastKey = 18;
 
     /// <summary>同一個鍵連續觸發的最小間隔，擋住彈跳與重複的 note on。</summary>
     private const float RepeatGuardSeconds = 0.02f;
@@ -79,7 +96,7 @@ public sealed class SelectionKeyControl : MonoBehaviour
     /// 進到一類裡面才是「調小／調大」。印著「調大」卻在清單上按不出任何變化，比沒
     /// 有字還糟 —— 區域條說的必須是按下去真的會發生的事。
     /// </remarks>
-    private enum Mode { Browse, Settings, SettingsMenu, Practice, Category }
+    private enum Mode { Browse, Settings, SettingsMenu, Practice, Category, Book }
 
     private static SelectionKeyControl instance;
 
@@ -147,12 +164,14 @@ public sealed class SelectionKeyControl : MonoBehaviour
         PracticeRoomScreen practice = PracticeRoomScreen.Instance;
         bool practiceOpen = practice != null && practice.IsOpen;
         bool selectionOpen = selectionPanel != null && selectionPanel.activeInHierarchy;
+        // 樂譜書是按下「決定」之後蓋上來的那一層，選難度就在它上面發生。
+        bool bookOpen = SongScoreBookOverlay.IsOpen;
 
         if (bar == null) bar = KeyZoneBar.Ensure();
 
         // 沒有畫面在聽的時候就收起來。條子說的是「現在按下去會發生什麼」——
         // 沒有人在聽的時候它說的就是假話。
-        if (!settingsOpen && !practiceOpen && !selectionOpen)
+        if (!settingsOpen && !practiceOpen && !selectionOpen && !bookOpen)
         {
             bar.SetVisible(false);
             bar.SetPressedKeys(null);
@@ -164,6 +183,7 @@ public sealed class SelectionKeyControl : MonoBehaviour
         bool categoryOpen = selectionOpen && selection != null && selection.CategoryMenuOpen;
         Mode want = settingsOpen ? (settings.SettingsMenuShowing ? Mode.SettingsMenu : Mode.Settings)
                   : practiceOpen ? Mode.Practice
+                  : bookOpen ? Mode.Book
                   : categoryOpen ? Mode.Category
                   : Mode.Browse;
         if (want != mode || !zonesBuilt)
@@ -178,7 +198,12 @@ public sealed class SelectionKeyControl : MonoBehaviour
         if (topKeyHeldSince >= 0f && Time.unscaledTime - topKeyHeldSince >= SettingsHoldSeconds)
         {
             topKeyHeldSince = -1f;
+            // 右邊那一塊在每一層的意思都是「退出這一層」，而不是固定去開設定。
+            // 分類抽屜拉下來的時候條子上寫著「返回」，按下去卻是把設定叫出來 ——
+            // 那是上一版的實際行為，條子說的和發生的事不是同一件。
             if (holdIsCategory) ToggleCategoryMenu();
+            else if (mode == Mode.Book) SongScoreBookOverlay.CloseFromKeyboard();
+            else if (mode == Mode.Category) CloseCategoryMenu();
             else ToggleSettings();
         }
     }
@@ -194,8 +219,11 @@ public sealed class SelectionKeyControl : MonoBehaviour
             // 和瀏覽同一套手勢，只是作用在練習室的曲目清單上 —— 兩個畫面做的是
             // 同一件事（挑一首、開始），手不該重學。
             zones.Add(new KeyZoneBar.Zone(0, 8, Localize.T("◀ 上一首", "◀ 上一首", "◀ PREV"), MoveGlow));
-            zones.Add(new KeyZoneBar.Zone(9, 17, Localize.T("開始練習", "开始练习", "START"), ActGlow));
-            zones.Add(new KeyZoneBar.Zone(18, SettingsZoneFirstKey - 1,
+            zones.Add(new KeyZoneBar.Zone(9, ModeZoneFirstKey - 1,
+                Localize.T("開始練習", "开始练习", "START"), ActGlow));
+            zones.Add(new KeyZoneBar.Zone(ModeZoneFirstKey, ModeZoneLastKey,
+                Localize.T("演奏會", "演奏会", "RECITAL"), SettingsGlow));
+            zones.Add(new KeyZoneBar.Zone(ModeZoneLastKey + 1, SettingsZoneFirstKey - 1,
                 Localize.T("下一首 ▶", "下一首 ▶", "NEXT ▶"), MoveGlow));
             zones.Add(new KeyZoneBar.Zone(SettingsZoneFirstKey, TopKey,
                 Localize.T("設定（長按）", "设定（长按）", "SETTINGS (HOLD)"), SettingsGlow));
@@ -206,13 +234,28 @@ public sealed class SelectionKeyControl : MonoBehaviour
             // 夠長的跑道才順手。
             zones.Add(new KeyZoneBar.Zone(0, CategoryZoneLastKey,
                 Localize.T("分類（長按）", "分类（长按）", "GENRE (HOLD)"), SettingsGlow));
-            zones.Add(new KeyZoneBar.Zone(CategoryZoneLastKey + 1, 9,
+            zones.Add(new KeyZoneBar.Zone(CategoryZoneLastKey + 1, 8,
                 Localize.T("◀ 上一首", "◀ 上一首", "◀ PREV"), MoveGlow));
-            zones.Add(new KeyZoneBar.Zone(10, 17, Localize.T("決定", "决定", "OK"), ActGlow));
-            zones.Add(new KeyZoneBar.Zone(18, SettingsZoneFirstKey - 1,
+            zones.Add(new KeyZoneBar.Zone(9, ModeZoneFirstKey - 1,
+                Localize.T("決定", "决定", "OK"), ActGlow));
+            zones.Add(new KeyZoneBar.Zone(ModeZoneFirstKey, ModeZoneLastKey,
+                Localize.T("模式", "模式", "MODE"), SettingsGlow));
+            zones.Add(new KeyZoneBar.Zone(ModeZoneLastKey + 1, SettingsZoneFirstKey - 1,
                 Localize.T("下一首 ▶", "下一首 ▶", "NEXT ▶"), MoveGlow));
             zones.Add(new KeyZoneBar.Zone(SettingsZoneFirstKey, TopKey,
                 Localize.T("設定（長按）", "设定（长按）", "SETTINGS (HOLD)"), SettingsGlow));
+        }
+        else if (mode == Mode.Book)
+        {
+            // 紙條是直的一疊，所以照設定清單那一套：左邊往下、右邊往上。低音在
+            // 左、清單的下方也在左，手和眼看到的是同一個方向。
+            zones.Add(new KeyZoneBar.Zone(0, 8,
+                Localize.T("▼ 下一個難度", "▼ 下一个难度", "▼ NEXT"), MoveGlow));
+            zones.Add(new KeyZoneBar.Zone(9, 17, Localize.T("開始", "开始", "START"), ActGlow));
+            zones.Add(new KeyZoneBar.Zone(18, SettingsZoneFirstKey - 1,
+                Localize.T("▲ 上一個難度", "▲ 上一个难度", "▲ PREV"), MoveGlow));
+            zones.Add(new KeyZoneBar.Zone(SettingsZoneFirstKey, TopKey,
+                Localize.T("返回（長按）", "返回（长按）", "BACK (HOLD)"), SettingsGlow));
         }
         else if (mode == Mode.Category)
         {
@@ -324,10 +367,14 @@ public sealed class SelectionKeyControl : MonoBehaviour
         int key = MidiNoteToKeyMapper.GetKeyIndex(note);
         if (key < 0 || key >= keyDown.Length) return;
         keyDown[key] = true;
-        if (key >= SettingsZoneFirstKey || key <= CategoryZoneLastKey)
+        // 左邊那一塊只有在**瀏覽**的時候才是長按的分類鍵。其他層（書、分類抽屜、
+        // 練習室）它是正常的一格，按住不該在背後把分類選單拉開。
+        bool leftHold = mode == Mode.Browse && key <= CategoryZoneLastKey;
+        bool rightHold = key >= SettingsZoneFirstKey;
+        if (leftHold || rightHold)
         {
             topKeyHeldSince = Time.unscaledTime;
-            holdIsCategory = key <= CategoryZoneLastKey;
+            holdIsCategory = leftHold;
         }
 
         float now = Time.unscaledTime;
@@ -336,6 +383,7 @@ public sealed class SelectionKeyControl : MonoBehaviour
 
         if (mode == Mode.Settings || mode == Mode.SettingsMenu) HandleSettingsKey(key);
         else if (mode == Mode.Practice) HandlePracticeKey(key);
+        else if (mode == Mode.Book) HandleBookKey(key);
         else if (mode == Mode.Category) HandleCategoryKey(key);
         else HandleBrowseKey(key);
     }
@@ -346,8 +394,9 @@ public sealed class SelectionKeyControl : MonoBehaviour
         if (selection == null || !selection.AcceptsKeyboardNavigation) return;
         // 兩端的區塊按一下不做事：它們只認長按，見 SettingsZoneFirstKey／CategoryZoneLastKey。
         if (key >= SettingsZoneFirstKey || key <= CategoryZoneLastKey) return;
-        if (key <= 9) selection.NudgeFromKeyboard(-1);
-        else if (key <= 17) selection.ConfirmFromKeyboard();
+        if (key <= 8) selection.NudgeFromKeyboard(-1);
+        else if (key < ModeZoneFirstKey) selection.ConfirmFromKeyboard();
+        else if (key <= ModeZoneLastKey) selection.ToggleRecitalFromKeyboard();
         else selection.NudgeFromKeyboard(1);
     }
 
@@ -366,8 +415,24 @@ public sealed class SelectionKeyControl : MonoBehaviour
         if (practice == null || !practice.IsOpen) return;
         if (key >= SettingsZoneFirstKey) return;
         if (key <= 8) practice.StepSelection(-1);
-        else if (key <= 17) practice.ConfirmFromKeyboard();
+        else if (key < ModeZoneFirstKey) practice.ConfirmFromKeyboard();
+        // 練習室這一邊的「模式」是回演奏會 —— 進得來就要出得去，而且是同一個位置。
+        else if (key <= ModeZoneLastKey) practice.ToggleModeFromKeyboard();
         else practice.StepSelection(1);
+    }
+
+    /// <summary>樂譜書：挑一張紙條，開始。</summary>
+    /// <remarks>
+    /// 這一層原本完全不認琴鍵。按「決定」之後書翻開，而選難度就在書上 —— 少了這
+    /// 一段，整條琴鍵操作在最後一步斷掉，連退回選曲都做不到。
+    /// </remarks>
+    private void HandleBookKey(int key)
+    {
+        if (!SongScoreBookOverlay.KeyboardReady) return;
+        if (key >= SettingsZoneFirstKey) return;   // 右邊那一塊只認長按
+        if (key <= 8) SongScoreBookOverlay.StepFocus(1);
+        else if (key <= 17) SongScoreBookOverlay.ConfirmFocus();
+        else SongScoreBookOverlay.StepFocus(-1);
     }
 
     private void HandleSettingsKey(int key)
@@ -398,6 +463,14 @@ public sealed class SelectionKeyControl : MonoBehaviour
         if (selection == null) selection = SongSelectionManager.Instance;
         if (selection == null || !selection.AcceptsKeyboardNavigation) return;
         selection.SetCategoryMenuOpen(!selection.CategoryMenuOpen);
+    }
+
+    /// <summary>收起分類抽屜。條子上寫「返回」，做的就得是返回。</summary>
+    private void CloseCategoryMenu()
+    {
+        if (selection == null) selection = SongSelectionManager.Instance;
+        if (selection == null) return;
+        selection.SetCategoryMenuOpen(false);
     }
 
     /// <summary>按住最高鍵在兩個模式之間切換。進得去就要出得來，用同一個動作。</summary>

@@ -123,20 +123,79 @@ public partial class SimpleCarouselSettings
             HeaderHeight = headerHeight; HeaderSize = headerSize;
             GroupHeight = groupHeight; GroupSize = groupSize; Spacing = spacing; WheelPixels = wheelPixels;
         }
+
+        /// <summary>整份等比放大。觸控裝置上用，見 <see cref="TouchRowMillimetres"/>。</summary>
+        /// <remarks>
+        /// 等比，不是只放大按鈕：只把按鈕拉大、字和列高不動的話，一列會變成一排
+        /// 擠在一起的大方塊，而「這一列在講什麼」反而更難讀。手指要的是整列都大。
+        /// </remarks>
+        public ListMetrics Scaled(float k)
+        {
+            if (k <= 1.001f) return this;
+            return new ListMetrics(RowHeight * k, TitleSize * k, ValueSize * k, ButtonWidth * k,
+                ButtonHeight * k, ValueWidth * k, SwitchWidth * k, SwitchHeight * k, ActionWidth * k,
+                BoxPadX * k, BoxPadTop * k, BoxPadBottom * k, HeaderHeight * k, HeaderSize * k,
+                GroupHeight * k, GroupSize * k, Spacing * k, WheelPixels * k);
+        }
     }
 
-    // 畫布的參考解析度是 2560 x 1440。
+    /// <summary>
+    /// 觸控時一列至少要有多高，單位是公釐。
+    /// </summary>
+    /// <remarks>
+    /// Apple 的 44pt 和 Material 的 48dp 換算成實體長度都在 7 公釐上下 —— 那是
+    /// 「手指按得準」的下限，不是建議值。而版面單位和公釐之間隔著兩層：畫布的
+    /// 縮放（2560x1440 當基準）和裝置的 DPI，兩層都和螢幕有關、都不是常數。
+    ///
+    /// 所以桌機那一組數字在平板上不會剛好、在手機上一定不夠：同樣 58 單位的一列，
+    /// 2560x1440 的螢幕上是 58 像素，iPhone 上是 52 像素 —— 但那是 17pt，連一半
+    /// 都不到。只能照實際尺寸回推，不能靠挑一組「看起來還行」的數字。
+    /// </remarks>
+    private const float TouchRowMillimetres = 7.5f;
+
+    // 畫布的參考解析度是 2560 x 1440（場景裡那張 Canvas 是 ScaleWithScreenSize、
+    // match 0.5），所以這裡的一個單位在 1440p 上就是一個畫素。
+    //
+    // 2026-11-26 整份放大：原本一列 58 單位、加減鈕 42x38。那在滑鼠上是「小而
+    // 緊湊」，在手指上是按不到 —— 42 單位的鈕在 iPad 上約 29pt、在手機上約 13pt，
+    // 而下限是 44pt。桌機這一組同時也是平板的底，所以它自己就得先夠大。
     private static readonly ListMetrics PageMetrics = new ListMetrics(
-        rowHeight: 58f, titleSize: 24f, valueSize: 23f, buttonWidth: 42f, buttonHeight: 38f,
-        valueWidth: 220f, switchWidth: 74f, switchHeight: 34f, actionWidth: 150f,
-        boxPadX: 28f, boxPadTop: 10f, boxPadBottom: 20f, headerHeight: 68f, headerSize: 30f,
-        groupHeight: 50f, groupSize: 19f, spacing: 28f, wheelPixels: 130f);
+        rowHeight: 84f, titleSize: 28f, valueSize: 26f, buttonWidth: 64f, buttonHeight: 60f,
+        valueWidth: 240f, switchWidth: 104f, switchHeight: 48f, actionWidth: 196f,
+        boxPadX: 32f, boxPadTop: 14f, boxPadBottom: 24f, headerHeight: 80f, headerSize: 34f,
+        groupHeight: 60f, groupSize: 22f, spacing: 30f, wheelPixels: 170f);
 
     private static readonly ListMetrics RailMetrics = new ListMetrics(
-        rowHeight: 50f, titleSize: 20f, valueSize: 19f, buttonWidth: 34f, buttonHeight: 32f,
-        valueWidth: 150f, switchWidth: 62f, switchHeight: 30f, actionWidth: 124f,
-        boxPadX: 18f, boxPadTop: 6f, boxPadBottom: 14f, headerHeight: 56f, headerSize: 24f,
-        groupHeight: 42f, groupSize: 16f, spacing: 16f, wheelPixels: 96f);
+        rowHeight: 64f, titleSize: 23f, valueSize: 22f, buttonWidth: 48f, buttonHeight: 44f,
+        valueWidth: 160f, switchWidth: 84f, switchHeight: 40f, actionWidth: 150f,
+        boxPadX: 20f, boxPadTop: 8f, boxPadBottom: 16f, headerHeight: 64f, headerSize: 27f,
+        groupHeight: 50f, groupSize: 18f, spacing: 18f, wheelPixels: 120f);
+
+    /// <summary>這一次建清單時用的放大倍率（觸控裝置才會 &gt; 1）。</summary>
+    private float listScale = 1f;
+
+    /// <summary>
+    /// 把「一列 7.5 公釐」換算成版面單位，再換算成倍率。
+    /// </summary>
+    /// <remarks>
+    /// 只在觸控裝置上放大。桌機的 <c>Screen.dpi</c> 在 Windows 上常常回報 96，
+    /// 和實際螢幕無關，拿它來縮放會讓同一台機器在不同顯示設定下長得不一樣。
+    ///
+    /// 上限 2.2 倍：再大就不是「按得到」而是「一頁只剩四列」，捲動的次數會把
+    /// 省下來的誤觸賺回去。
+    /// </remarks>
+    private float ResolveListScale()
+    {
+        if (!Application.isMobilePlatform) return 1f;
+        float dpi = Screen.dpi;
+        if (dpi < 40f) return 1f;               // 回報不出來就不要亂縮放
+        float canvasScale = 1f;
+        Canvas canvas = settingsPanel != null ? settingsPanel.GetComponentInParent<Canvas>() : null;
+        if (canvas != null && canvas.scaleFactor > 0.01f) canvasScale = canvas.scaleFactor;
+        float wantPixels = TouchRowMillimetres * dpi / 25.4f;
+        float wantUnits = wantPixels / canvasScale;
+        return Mathf.Clamp(wantUnits / PageMetrics.RowHeight, 1f, 2.2f);
+    }
 
     /// <summary>大項卡片的尺寸。兩欄三列，1684 x 720，置中。</summary>
     private const float CardWidth = 820f;
@@ -180,6 +239,9 @@ public partial class SimpleCarouselSettings
     private TextMeshProUGUI chromeBackLabel;
     private TextMeshProUGUI chromeModeLabel;
     private SettingsGlyph chromeModeGlyph;
+    private GameObject chromeViewButton;
+    private TextMeshProUGUI chromeViewLabel;
+    private SettingsGlyph chromeViewGlyph;
 
     /// <summary>
     /// 每個子分類裡有哪些項目，**照 SetGroup 寫的順序**。
@@ -245,9 +307,12 @@ public partial class SimpleCarouselSettings
         host.pivot = new Vector2(0.5f, 0.5f);
         host.sizeDelta = new Vector2(DetailWidth, -148f);
         host.anchoredPosition = new Vector2(0f, -46f);
-        pageList = BuildList(host, CategoryOrder, 1, PageMetrics, 0f);
+        listScale = ResolveListScale();
+        pageList = BuildList(host, CategoryOrder, 1, PageMetrics.Scaled(listScale), 0f);
         pageList.DrillDown = true;
         settingsListHost = host.gameObject;
+        // 方塊版面和清單是同一層的兩份，誰看得見由 ApplyTileMode 決定。
+        BuildTileScreen(root, host);
         settingsPageRoot = root.gameObject;
     }
 
@@ -412,7 +477,7 @@ public partial class SimpleCarouselSettings
 
         RectTransform host = SettingsUiKit.CreateRect("ListHost", root);
         SettingsUiKit.Stretch(host, 4f, 10f, 4f, 10f);
-        railList = BuildList(host, PreviewCategories, 1, RailMetrics, 14f);
+        railList = BuildList(host, PreviewCategories, 1, RailMetrics.Scaled(listScale), 14f);
         previewRailRoot = root.gameObject;
     }
 
@@ -446,6 +511,18 @@ public partial class SimpleCarouselSettings
         modeRect.pivot = new Vector2(1f, 1f);
         modeRect.anchoredPosition = new Vector2(-36f, -32f);
         mode.onClick.AddListener(ToggleScreenMode);
+
+        // 「詳細模式」在預覽鈕底下，而且只有進到某一類之後才出現 —— 在大項那一層
+        // 沒有東西可以用兩種方式排，擺一顆按不出變化的鈕只會讓人以為壞了。
+        Button view = SettingsUiKit.CreateButton(root, "ViewButton", SettingsUiKit.Tone.Lacquer,
+            SettingsGlyph.Shape.Sliders, Localize.T("詳細模式", "详细模式", "Detailed"), 21f,
+            new Vector2(218f, 50f), out chromeViewLabel, out chromeViewGlyph);
+        RectTransform viewRect = (RectTransform)view.transform;
+        viewRect.anchorMin = viewRect.anchorMax = new Vector2(1f, 1f);
+        viewRect.pivot = new Vector2(1f, 1f);
+        viewRect.anchoredPosition = new Vector2(-36f, -94f);
+        view.onClick.AddListener(ToggleTileMode);
+        chromeViewButton = view.gameObject;
     }
 
     private ListView BuildList(RectTransform host, SettingsCategory[] categories, int columns,
@@ -654,7 +731,9 @@ public partial class SimpleCarouselSettings
         SettingsUiKit.AddImage(rule.gameObject, SettingsUiKit.RuleSprite(true),
             WithAlpha(SettingsUiKit.Gold, 0.18f), false);
 
-        const float right = 8f;
+        // 右緣留白跟著按鈕一起長：8 單位在 42 寬的鈕旁邊剛好，在 64 寬的鈕旁邊
+        // 會讓按鈕看起來快要掉出列外。
+        float right = Mathf.Max(8f, m.ButtonWidth * 0.19f);
         float controlWidth;
         int captured = index;
 
@@ -695,7 +774,7 @@ public partial class SimpleCarouselSettings
                 track.gameObject.AddComponent<SettingsButtonFeel>().Configure(toggle, null, glow, null, null);
                 toggle.onClick.AddListener(() => StepSetting(captured, 1));
 
-                const float stateWidth = 100f;
+                float stateWidth = m.ValueWidth * 0.45f;
                 view.Value = SettingsUiKit.CreateLabel(row, "State", m.ValueSize * 0.9f, SettingsUiKit.MutedText,
                     TextAlignmentOptions.MidlineRight);
                 SettingsUiKit.Place(view.Value.rectTransform, new Vector2(1f, 0.5f), new Vector2(1f, 0.5f),
@@ -739,6 +818,13 @@ public partial class SimpleCarouselSettings
                     number ? SettingsGlyph.Shape.Minus : SettingsGlyph.Shape.ChevronLeft, null, 0f, size, out _, out _);
                 PlaceFromRight(view.Minus.transform, right + m.ButtonWidth + 4f + m.ValueWidth + 4f);
 
+                // 命中區往外擴一圈，但按鈕本身不變大。擴到和列一樣高：一列就是手指
+                // 瞄的那條帶子，瞄準列而打在列裡任何地方，都該算打中。
+                float padY = Mathf.Max(0f, (m.RowHeight - m.ButtonHeight) * 0.5f - 2f);
+                float padX = m.ButtonWidth * 0.2f;
+                SettingsUiKit.ExpandHitArea(view.Plus, padX, padY);
+                SettingsUiKit.ExpandHitArea(view.Minus, padX, padY);
+
                 if (number)
                 {
                     // 數值按住會連續調。選項不會：循環切換按住的話一下就轉過頭。
@@ -753,6 +839,25 @@ public partial class SimpleCarouselSettings
                 controlWidth = right + 2f * m.ButtonWidth + m.ValueWidth + 8f;
                 break;
             }
+        }
+
+        // 開關和動作整列都可以按。
+        //
+        // 手指的落點是一個直徑七八公釐的圓，不是一個點 —— 而開關那顆藥丸只有
+        // 104x48，動作鈕也只有一塊。整列是現成的、已經夠大的目標，而且「按這一
+        // 列」本來就是使用者心裡想做的事（他要改的是這一項，不是那顆藥丸）。
+        //
+        // 加減那種有方向的不能這樣做：整列按下去該往哪一邊沒有答案。
+        if (view.Kind == RowKind.Switch || view.Kind == RowKind.Action)
+        {
+            var rowButton = row.gameObject.AddComponent<Button>();
+            rowButton.targetGraphic = hover;
+            rowButton.transition = Selectable.Transition.None;
+            // 內層那顆自己會收到點擊（事件只送給最靠近的那一個處理者），所以不會
+            // 一次觸發兩遍。拖著捲動也不會算成點擊：拖曳一開始 eligibleForClick
+            // 就被清掉了。
+            if (view.Kind == RowKind.Switch) rowButton.onClick.AddListener(() => StepSetting(captured, 1));
+            else rowButton.onClick.AddListener(() => RunSettingAction(captured));
         }
 
         view.Title = SettingsUiKit.CreateLabel(row, "Title", m.TitleSize, SettingsUiKit.TextColour,
@@ -879,6 +984,7 @@ public partial class SimpleCarouselSettings
     public void MoveSettingFocus(int delta)
     {
         if (CategoryMenuShowing) { MoveMenuFocus(delta); return; }
+        if (TileModeShowing) { MoveTileFocus(delta); return; }
         CollectFocusable();
         if (focusable.Count == 0) return;
 
@@ -900,6 +1006,7 @@ public partial class SimpleCarouselSettings
     public void StepFocusedSetting(int direction)
     {
         if (CategoryMenuShowing) { ConfirmSettingFocus(); return; }
+        if (TileModeShowing) { StepTileFocus(direction); return; }
         if (focusedSetting < 0) { MoveSettingFocus(1); return; }
         StepSetting(focusedSetting, direction);
     }
@@ -1169,7 +1276,8 @@ public partial class SimpleCarouselSettings
         openCategory = category;
         bool detail = category.HasValue;
         if (settingsMenuRoot != null) settingsMenuRoot.SetActive(!detail);
-        if (settingsListHost != null) settingsListHost.SetActive(detail);
+        RebuildTiles();
+        ApplyTileMode(detail);
 
         // 換層就把游標收掉：它原本指著的那一列（或那張卡片）已經不在畫面上了。
         focusedSetting = -1;
@@ -1194,6 +1302,7 @@ public partial class SimpleCarouselSettings
         bool preview = mode == ScreenMode.Preview;
         if (settingsPageRoot != null) settingsPageRoot.SetActive(!preview);
         if (previewRailRoot != null) previewRailRoot.SetActive(preview);
+        ApplyTileMode(false);
         // 預覽的外框整個關掉，不只是藏起來：GameplaySettingsPreview 在停用時會自己
         // 收掉那一場遊戲，設定頁上就不會有一首歌在背後偷偷播。
         if (gameplayPreviewFrame != null) gameplayPreviewFrame.SetActive(preview);
@@ -1221,6 +1330,16 @@ public partial class SimpleCarouselSettings
             : Localize.T("譜面預覽", "谱面预览", "Chart Preview"));
         if (chromeModeGlyph != null)
             chromeModeGlyph.Kind = preview ? SettingsGlyph.Shape.Sliders : SettingsGlyph.Shape.Play;
+
+        bool inCategory = !preview && openCategory.HasValue;
+        if (chromeViewButton != null) chromeViewButton.SetActive(inCategory);
+        // 鈕上寫的是**按下去會變成什麼**，不是現在是什麼。寫現在是什麼的開關，
+        // 每個人第一次按都會按錯一次。
+        SettingsUiKit.SetText(chromeViewLabel, tileMode
+            ? Localize.T("詳細模式", "详细模式", "Detailed")
+            : Localize.T("方塊模式", "方块模式", "Tiles"));
+        if (chromeViewGlyph != null)
+            chromeViewGlyph.Kind = tileMode ? SettingsGlyph.Shape.Sliders : SettingsGlyph.Shape.Diamond;
     }
 
     // ------------------------------------------------------------------
@@ -1230,6 +1349,7 @@ public partial class SimpleCarouselSettings
     private void RefreshLists()
     {
         RefreshMenu();
+        RefreshTiles();
         RefreshList(pageList);
         RefreshList(railList);
     }
@@ -1373,11 +1493,11 @@ public partial class SimpleCarouselSettings
         {
             bool onPage = settingsPageRoot != null && hit.transform.IsChildOf(settingsPageRoot.transform);
             bool onChrome = chromeRoot != null && hit.transform.IsChildOf(chromeRoot.transform);
-            if (onPage || onChrome) ScrollListBy(pageList, -wheel * PageMetrics.WheelPixels);
+            if (onPage || onChrome) ScrollListBy(pageList, -wheel * PageMetrics.WheelPixels * listScale);
         }
         else if (railList != null && hit.transform.IsChildOf(railList.Viewport))
         {
-            ScrollListBy(railList, -wheel * RailMetrics.WheelPixels);
+            ScrollListBy(railList, -wheel * RailMetrics.WheelPixels * listScale);
         }
     }
 

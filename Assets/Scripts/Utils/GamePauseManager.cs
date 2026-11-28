@@ -333,7 +333,7 @@ public class GamePauseManager : MonoBehaviour
             leafWear.Strength = 0.88f;
             leafWear.EdgeDepth = 0.075f;
             leafWear.Mottle = 0.24f;
-            leafWear.Foxing = 5;
+            leafWear.Foxing = 10;
         }
         var leafRule = PageRuleGraphic.Attach(leafRT, 43,
             new Color(0.22f, 0.115f, 0.05f, 0.90f), 0.040f, 4.4f, true, 2);

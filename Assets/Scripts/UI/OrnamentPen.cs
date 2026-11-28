@@ -195,10 +195,58 @@ public struct OrnamentPen
         float insetV, float width, Color colour, int seed, float wear, int segments = 22)
     {
         if (insetU >= 0.45f || insetV >= 0.45f) return;
+        var path = new System.Collections.Generic.List<Vector2>(segments * 4 + 4);
+        BookPath(path, r, profile, insetU, insetV, segments);
+        WornPath(vh, path, width, colour, seed, wear);
+    }
+
+    /// <summary>
+    /// The same rule round a book, but continuous: it wears by going pale
+    /// rather than by losing segments.
+    /// </summary>
+    /// <remarks>
+    /// **Why not <see cref="WornBookFrame"/>.** That one lays the rule as a
+    /// chain of short segments, nudges each one off the axis by a fraction of
+    /// the line's own width, and drops some of them outright. On a page nine
+    /// hundred pixels across, that is a rule pressed by hand. On a carousel
+    /// card the whole rule is between one and two pixels wide, so the nudge is
+    /// sub-pixel noise and the missing segments are just gaps -- what lands on
+    /// screen is a dotted scratch, and the eye reads a scratch as damage to the
+    /// screen rather than age in the book.
+    ///
+    /// Fading survives any size because it costs no geometry: a rule that is
+    /// continuous but uneven in strength still says "rubbed" at three pixels,
+    /// where a rule that is broken says "broken". The fade runs a whole number
+    /// of cycles round the frame so the two ends meet without a seam.
+    /// </remarks>
+    public void BookRule(VertexHelper vh, Rect r, BookShape.Profile profile, float insetU,
+        float insetV, float width, Color colour, int seed, float wear,
+        float reliefAmount = 0.55f, int segments = 22)
+    {
+        if (insetU >= 0.45f || insetV >= 0.45f) return;
+        var path = new System.Collections.Generic.List<Vector2>(segments * 4 + 4);
+        BookPath(path, r, profile, insetU, insetV, segments);
+
+        float worn = Mathf.Clamp01(wear);
+        var fade = new float[path.Count];
+        float phase = Wobble(seed, 17) * Mathf.PI * 2f;
+        float last = Mathf.Max(1, path.Count - 1);
+        for (int i = 0; i < path.Count; i++)
+        {
+            float t = i / last * Mathf.PI * 2f;
+            float s = Mathf.Sin(t * 5f + phase) * 0.6f + Mathf.Sin(t * 2f + phase * 2.1f) * 0.4f;
+            fade[i] = 1f - worn * 0.38f * (0.5f + 0.5f * s);
+        }
+
+        Ribbon(vh, path, width, colour, reliefAmount, fade);
+    }
+
+    /// <summary>The closed path one rule follows round a book, in draw order.</summary>
+    private static void BookPath(System.Collections.Generic.List<Vector2> path, Rect r,
+        BookShape.Profile profile, float insetU, float insetV, int segments)
+    {
         float farU = 1f - insetU;
         float farV = 1f - insetV;
-        var path = new System.Collections.Generic.List<Vector2>(segments * 4 + 4);
-
         for (int i = 0; i <= segments; i++)
             path.Add(BookShape.Map(r, Mathf.Lerp(insetU, farU, i / (float)segments), farV, profile));
         for (int i = 1; i <= segments; i++)
@@ -208,8 +256,6 @@ public struct OrnamentPen
         for (int i = 1; i <= segments; i++)
             path.Add(BookShape.Map(r, insetU, Mathf.Lerp(insetV, farV, i / (float)segments), profile));
         path.Add(path[0]);
-
-        WornPath(vh, path, width, colour, seed, wear);
     }
 
     /// <summary>Lays a worn rule round all four sides of a rect.</summary>
@@ -319,10 +365,17 @@ public struct OrnamentPen
     /// which reads as a hand-drawn rule on a long straight line and as noise on
     /// anything tightly curved.
     /// </remarks>
+    /// <param name="fade">
+    /// Optional per-point alpha multiplier, one entry per path point. Lets a
+    /// continuous band be strong in places and faint in others without
+    /// breaking it into pieces.
+    /// </param>
     public void Ribbon(VertexHelper vh, System.Collections.Generic.IList<Vector2> path,
-        float width, Color colour, float reliefAmount)
+        float width, Color colour, float reliefAmount,
+        System.Collections.Generic.IList<float> fade = null)
     {
         if (path == null || path.Count < 2 || width < 0.2f) return;
+        if (fade != null && fade.Count < path.Count) fade = null;
 
         float half = width * 0.5f;
         float core = half * 0.55f;
@@ -343,6 +396,12 @@ public struct OrnamentPen
             float lit = Vector2.Dot(normal, light) * 0.5f + 0.5f;
             Color outer = Color.Lerp(colour, pale, lit * reliefAmount);
             Color inner = Color.Lerp(colour, deep, (1f - lit) * reliefAmount);
+            if (fade != null)
+            {
+                float k = Mathf.Clamp01(fade[i]);
+                outer.a *= k;
+                inner.a *= k;
+            }
 
             Vector2 point = path[i];
             AddVertex(vh, point + normal * half, Transparent(outer));
@@ -361,6 +420,80 @@ public struct OrnamentPen
                 vh.AddTriangle(a + band, b + band + 1, b + band);
             }
         }
+    }
+
+    /// <summary>
+    /// One solid stud: a disc with a feathered rim, lit across like a bead of
+    /// gold pressed into the board.
+    /// </summary>
+    /// <remarks>
+    /// **Why a filled shape and not a scroll.** A scroll is read from the line
+    /// that draws it, and a line only exists once it covers a pixel. Below that
+    /// a four-petal rosette is four scratches that happen to sit near each
+    /// other. A disc is read from its area, so it still says "a dot of gold" at
+    /// three pixels across -- which is all the ornament on a carousel card ever
+    /// gets.
+    ///
+    /// The rim is transparent and the inner ring is not, so the edge is a
+    /// gradient: uGUI has no antialiasing, and a hard-edged disc this small
+    /// crawls as the card scrolls.
+    /// </remarks>
+    public void Bead(VertexHelper vh, Vector2 centre, float radius, Color colour)
+    {
+        if (radius < 0.3f) return;
+        const int points = 10;
+        Vector2 light = new Vector2(-0.42f, 0.91f).normalized;
+        Color deep = new Color(colour.r * 0.42f, colour.g * 0.34f, colour.b * 0.26f, colour.a);
+        Color pale = Color.Lerp(colour, Color.white, 0.62f);
+        int first = vh.currentVertCount;
+
+        AddVertex(vh, centre, Color.Lerp(colour, pale, 0.25f * relief));
+        for (int i = 0; i < points; i++)
+        {
+            float a = i / (float)points * Mathf.PI * 2f;
+            Vector2 direction = new Vector2(Mathf.Cos(a), Mathf.Sin(a));
+            float lit = Vector2.Dot(direction, light);
+            Color rim = lit > 0f
+                ? Color.Lerp(colour, pale, lit * relief)
+                : Color.Lerp(colour, deep, -lit * relief);
+            AddVertex(vh, centre + direction * (radius * 0.55f), rim);
+            AddVertex(vh, centre + direction * radius, Transparent(rim));
+        }
+
+        for (int i = 0; i < points; i++)
+        {
+            int a = first + 1 + i * 2;
+            int b = first + 1 + (i + 1) % points * 2;
+            vh.AddTriangle(first, a, b);
+            vh.AddTriangle(a, a + 1, b + 1);
+            vh.AddTriangle(a, b + 1, b);
+        }
+    }
+
+    /// <summary>
+    /// One small lit diamond: an index, a stud, a terminal on a rule.
+    /// </summary>
+    /// <remarks>
+    /// 一條帶子的末端是一刀切出來的，位置不好指；一顆菱形是一個**點**，而點可以
+    /// 被指得很準 —— 儀表給的是針，不是一根彩色的柱子。上頂點偏白、下頂點偏墨，
+    /// 所以它是被照著的而不是貼上去的。
+    /// </remarks>
+    /// <param name="waist">腰身佔半高的比例。1 是正菱形，0.58 是細長的指針。</param>
+    public static void Lozenge(VertexHelper vh, Vector2 centre, float size, float waist,
+        Color face, Color edge)
+    {
+        if (size < 0.6f) return;
+        float half = size * 0.5f;
+        float wide = half * Mathf.Max(0.05f, waist);
+        int start = vh.currentVertCount;
+
+        AddVertex(vh, centre + new Vector2(0f, half), Color.Lerp(face, Color.white, 0.62f));
+        AddVertex(vh, centre + new Vector2(wide, 0f), face);
+        AddVertex(vh, centre + new Vector2(0f, -half), Color.Lerp(face, edge, 0.55f));
+        AddVertex(vh, centre + new Vector2(-wide, 0f), face);
+
+        vh.AddTriangle(start, start + 1, start + 2);
+        vh.AddTriangle(start, start + 2, start + 3);
     }
 
     public Color Tone(Color colour, float amount)

@@ -625,6 +625,9 @@ public sealed class PracticeRoomScreen : MonoBehaviour
     /// 走的是 <c>filtered</c>（畫面上真正列出來的那份），不是完整的 <c>songs</c> ——
     /// 有篩選的時候，鍵盤跳到一首看不見的歌會像是壞掉。
     /// </remarks>
+    /// <summary>鍵盤：回演奏會（和 Esc 同一條路）。</summary>
+    public void ToggleModeFromKeyboard() => SwitchToRecital();
+
     public void StepSelection(int delta)
     {
         if (!IsOpen || filtered.Count == 0 || delta == 0) return;

@@ -759,6 +759,8 @@ internal sealed class RecitalSidePlaques : MonoBehaviour
         {
             float earned = marks != null && i < marks.Length ? Mathf.Max(0f, marks[i]) : 0f;
             criterionBars[i].Set(earned / ceiling, earned >= pass ? Gilt : Shortfall);
+            // 滿分會隨模式換（演奏會多一千），所以及格線的位置每次都要重算。
+            criterionBars[i].MarkPass(pass / ceiling);
             SetText(criterionValues[i], earned > 0.5f ? $"{earned:N0}" : "—");
             criterionValues[i].color = earned > 0.5f ? Cream : CreamDim;
         }

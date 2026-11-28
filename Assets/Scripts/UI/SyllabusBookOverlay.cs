@@ -574,11 +574,15 @@ public sealed class SyllabusBookOverlay : MonoBehaviour
         if (wear != null)
         {
             wear.Shape(sheet);
+            // 訂口在哪一側。夾在書裡的那一邊摸不到也曬不到，磨損要幾乎收
+            // 乾；四邊一樣深的話，攤開的兩頁會各自描一圈黑框，讀起來是並排
+            // 的兩張卡不是一本書。
+            wear.Gutter = name == "LeftPage" ? 1 : -1;
             wear.Stain = new Color(0.30f, 0.175f, 0.085f, 1f);
             wear.Strength = 0.88f;
             wear.EdgeDepth = 0.075f;
             wear.Mottle = 0.24f;
-            wear.Foxing = 6;
+            wear.Foxing = 12;
         }
         PageRuleGraphic rule = PageRuleGraphic.Attach(page.rectTransform, seed,
             new Color(0.22f, 0.115f, 0.05f, 0.90f), 0.040f, 4.4f, true, 2);

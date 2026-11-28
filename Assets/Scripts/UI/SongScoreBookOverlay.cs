@@ -49,6 +49,7 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         public Button slower;
         public Button faster;
         public Button reset;
+        public Outline rim;
         public bool practiceAllowed;
         public bool expanded;
         public bool requested;
@@ -177,11 +178,15 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         if (wear != null)
         {
             wear.Shape(sheetShape);
+            // 訂口在哪一側。夾在書裡的那一邊摸不到也曬不到，磨損要幾乎收
+            // 乾；四邊一樣深的話，攤開的兩頁會各自描一圈黑框，讀起來是並排
+            // 的兩張卡不是一本書。
+            wear.Gutter = name == "LeftPage" ? 1 : -1;
             wear.Stain = new Color(0.30f, 0.175f, 0.085f, 1f);
             wear.Strength = 0.88f;
             wear.EdgeDepth = 0.075f;
             wear.Mottle = 0.24f;
-            wear.Foxing = 6;
+            wear.Foxing = 12;
         }
         // 版框。這一條比什麼都關鍵：有了它，紙上的東西才是「一頁的內容」。
         // 磨損收一點。斷得太碎讀起來是虛線，那是另一種「工整」。
@@ -282,11 +287,11 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
             plateWear.Strength = 0.66f;
             plateWear.EdgeDepth = 0.10f;
             plateWear.Mottle = 0.22f;
-            plateWear.Foxing = 2;
+            plateWear.Foxing = 4;
         }
         Outline rim = plate.gameObject.AddComponent<Outline>();
-        rim.effectColor = new Color(0.31f, 0.14f, 0.065f, 0.92f);
-        rim.effectDistance = new Vector2(1f, -1f);
+        rim.effectColor = RimIdle;
+        rim.effectDistance = RimIdleOffset;
         Button button = plate.gameObject.AddComponent<Button>();
         plate.raycastTarget = true;
         button.targetGraphic = plate;
@@ -471,7 +476,8 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
             speedLabel = speedLabel,
             slower = slower,
             faster = faster,
-            reset = reset
+            reset = reset,
+            rim = rim
         };
         difficultyEntries.Add(entry);
 
@@ -507,7 +513,7 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         RefreshPracticeRow(entry);
 
         EventTrigger hover = plate.gameObject.AddComponent<EventTrigger>();
-        AddHoverTrigger(hover, EventTriggerType.PointerEnter, () => ExpandAnalysis(entry));
+        AddHoverTrigger(hover, EventTriggerType.PointerEnter, () => FocusFromPointer(entry));
         AddHoverTrigger(hover, EventTriggerType.PointerExit, () => CollapseAnalysis(entry));
 
         // 側耳：手指沒有「滑過」。
@@ -839,6 +845,93 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
     {
         if (page == null) return;
         for (int i = page.childCount - 1; i >= 0; i--) Destroy(page.GetChild(i).gameObject);
+    }
+
+    // ── 鍵盤（MIDI）操作 ────────────────────────────────────────────────
+    //
+    // 這本書是按下「決定」之後擋在前面的那一層，而它原本只認滑鼠 —— 用琴選完歌、
+    // 書一翻開，接下來每一個鍵都沒有反應，連退出去都做不到。**選難度就發生在這
+    // 裡**，所以少接這一層，等於整條琴鍵操作在最關鍵的一步斷掉。
+
+    /// <summary>書翻開了、而且還沒開始退場。</summary>
+    public static bool KeyboardReady =>
+        instance != null && !instance.leaving && instance.difficultyEntries.Count > 0;
+
+    /// <summary>游標往上／下一張紙條。</summary>
+    public static void StepFocus(int direction)
+    {
+        if (KeyboardReady) instance.MoveFocus(direction);
+    }
+
+    /// <summary>就這一張，開始。</summary>
+    public static void ConfirmFocus()
+    {
+        if (KeyboardReady) instance.ConfirmFocused();
+    }
+
+    /// <summary>闔上書，回選曲。</summary>
+    public static void CloseFromKeyboard()
+    {
+        if (instance != null && !instance.leaving) instance.CloseBook();
+    }
+
+    private static readonly Color RimIdle = new Color(0.31f, 0.14f, 0.065f, 0.92f);
+    private static readonly Color RimLit = new Color(
+        ClassicalBookUITheme.Gold.r, ClassicalBookUITheme.Gold.g,
+        ClassicalBookUITheme.Gold.b, 1f);
+    private static readonly Vector2 RimIdleOffset = new Vector2(1f, -1f);
+    private static readonly Vector2 RimLitOffset = new Vector2(3f, -3f);
+
+    /// <summary>游標停在第幾張，-1 是還沒動過。</summary>
+    private int focused = -1;
+
+    private void MoveFocus(int direction)
+    {
+        int count = difficultyEntries.Count;
+        if (count == 0 || direction == 0) return;
+        // 第一下只是「停在最上面那一張」，不是「從最上面再往前一張」—— 書剛翻開
+        // 時沒有游標，那一下該讓游標出現，而不是立刻繞到最後一張去。
+        int next = focused < 0
+            ? (direction > 0 ? 0 : count - 1)
+            : ((focused + direction) % count + count) % count;
+        SetFocus(next);
+        UiSfx.Move();
+    }
+
+    private void SetFocus(int index)
+    {
+        if (index < 0 || index >= difficultyEntries.Count) return;
+        focused = index;
+        for (int i = 0; i < difficultyEntries.Count; i++) PaintRim(difficultyEntries[i], i == index);
+        // 游標落在哪，哪一張的技術抽屜就拉開 —— 和滑鼠移過去是**同一件事**，
+        // 不是第二種狀態。兩種輸入看到的書必須是同一本。
+        ExpandAnalysis(difficultyEntries[index]);
+    }
+
+    /// <summary>滑鼠移過去也算把游標放在這裡 —— 兩種輸入看到的是同一本書。</summary>
+    private void FocusFromPointer(DifficultyEntry entry)
+    {
+        int index = difficultyEntries.IndexOf(entry);
+        if (index >= 0) SetFocus(index);
+        else ExpandAnalysis(entry);
+    }
+
+    private void ConfirmFocused()
+    {
+        // 還沒移過游標就按開始＝照書上第一張（難度最低的那一張）。按下去總得有事
+        // 發生，而「什麼都沒有」是最糟的一種回應。
+        if (focused < 0) SetFocus(0);
+        if (focused < 0 || focused >= difficultyEntries.Count) return;
+        DifficultyEntry entry = difficultyEntries[focused];
+        if (entry?.option != null) ChooseDifficulty(entry.option);
+    }
+
+    /// <summary>游標那一張的金邊亮起來，其餘收回去。</summary>
+    private static void PaintRim(DifficultyEntry entry, bool lit)
+    {
+        if (entry == null || entry.rim == null) return;
+        entry.rim.effectColor = lit ? RimLit : RimIdle;
+        entry.rim.effectDistance = lit ? RimLitOffset : RimIdleOffset;
     }
 
     private void CloseBook()

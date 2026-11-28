@@ -159,7 +159,7 @@ public sealed class SyllabusExamHall : MonoBehaviour
             wear.Strength = 0.88f;
             wear.EdgeDepth = 0.075f;
             wear.Mottle = 0.24f;
-            wear.Foxing = 6;
+            wear.Foxing = 12;
         }
         PageRuleGraphic rule = PageRuleGraphic.Attach(sheet, 41,
             new Color(0.22f, 0.115f, 0.05f, 0.90f), 0.040f, 4.4f, true, 2);

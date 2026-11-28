@@ -56,10 +56,14 @@ public sealed class ChartAnalysisPanel
         root.sizeDelta = new Vector2(PanelWidth, PanelHeight);
 
         var background = root.gameObject.AddComponent<Image>();
-        // gain 4：tint 0.12 會把紙的 0.0214 標準差壓成 8-bit 上的 0.74 級，整塊面板
-        // 跨不到一個色階。放大之後是 4.35 級，而平均亮度不變。
+        // tint 0.12 會把紙的標準差壓成 8-bit 上的 0.74 級，整塊面板跨不到一個色
+        // 階，所以要放大；放大是繞著均值轉的，平均亮度不變。
+        //
+        // gain 從 4.5 改 5.5：紙場的雲收小之後整場 sd 從 0.0214 掉到 0.0172（見
+        // ClassicalBookUITheme 的 cloud 註解），4.5 只剩 3.70 級。5.5 是 4.52 級，
+        // 零 clip。
         ClassicalBookUITheme.ApplyDarkSurface(background,
-            new Color(0.12f, 0.055f, 0.032f, 0.985f), ClassicalBookUITheme.Surface.Paper, 4.5f);
+            new Color(0.12f, 0.055f, 0.032f, 0.985f), ClassicalBookUITheme.Surface.Paper, 5.5f);
         background.raycastTarget = false;
         var outline = root.gameObject.AddComponent<Outline>();
         outline.effectColor = new Color(ClassicalBookUITheme.Gold.r, ClassicalBookUITheme.Gold.g,

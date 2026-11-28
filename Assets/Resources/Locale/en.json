@@ -319,5 +319,9 @@
  "開始": "Start",
  "開始練習": "Start practice",
  "關閉": "Close",
- "顫音": "Trills"
+ "顫音": "Trills",
+ "最近的挑戰": "Recent attempts",
+ "目前由《{0}》撐著": "Carried by “{0}”",
+ "已計入評分": "Counted",
+ "差 {0:N0} 分，未計入": "{0:N0} short, not counted"
 }

@@ -2747,9 +2747,10 @@ public class JudgmentManager : MonoBehaviour
             catch { }
         }
 
-        private void TryIncrementStats(JudgmentResult res, bool isSustainTick = false)
+        private void TryIncrementStats(JudgmentResult res, bool isSustainTick = false,
+            NoteData note = null)
         {
-            try { StatsManager.Instance?.Increment(res, isSustainTick); } catch { }
+            try { StatsManager.Instance?.Increment(res, isSustainTick, note); } catch { }
             // Mark HUD dirty; actual refresh happens once at end of Update() to avoid
             // N TextMeshPro mesh rebuilds when N notes are judged in the same frame.
             _hudDirty = true;
@@ -2759,10 +2760,11 @@ public class JudgmentManager : MonoBehaviour
         /// Record one judgment whose score share is scaled -- the recital-mode
         /// path, where where the key landed matters as well as when.
         /// </summary>
-        private void TryIncrementStats(JudgmentResult res, bool isSustainTick, decimal itemWeight)
+        private void TryIncrementStats(JudgmentResult res, bool isSustainTick, decimal itemWeight,
+            NoteData note)
         {
-            if (itemWeight == 1m) { TryIncrementStats(res, isSustainTick); return; }
-            try { StatsManager.Instance?.Increment(res, isSustainTick, itemWeight); } catch { }
+            if (itemWeight == 1m) { TryIncrementStats(res, isSustainTick, note); return; }
+            try { StatsManager.Instance?.Increment(res, isSustainTick, itemWeight, note); } catch { }
             // Mark HUD dirty; actual refresh happens once at end of Update() to avoid
             // N TextMeshPro mesh rebuilds when N notes are judged in the same frame.
             _hudDirty = true;
@@ -3082,7 +3084,9 @@ public class JudgmentManager : MonoBehaviour
                         EarlyClaimCorrector.RecordJudgment(
                             claimedNd.startLane, claimedNd.endLane,
                             payload.targetTimeMs, payload.inputSongPosMs,
-                            payload.result, RecitalWeight(payload), !payload.isHoldHead,
+                            payload.result,
+                            RecitalWeight(payload) * StatsManager.ScaleFor(claimedNd),
+                            !payload.isHoldHead,
                             payload.note.transform.position);
                     }
                 }
@@ -4029,7 +4033,7 @@ public class JudgmentManager : MonoBehaviour
                 // 同一個字講兩種意思只會讓人照著它調錯方向。
                 if (payload.triggerPopup) { ShowJudgementPopups(payload.buttonId, note.transform.position, payload.result, preciseTail); }
                 TryIncrementStats(payload.result, false,
-                    note.IsStaccato ? RecitalWeight(payload, true) : 1m);
+                    note.IsStaccato ? RecitalWeight(payload, true) : 1m, note.NoteData);
                 RecordTimingOffsetIfNeeded(payload);
                 try { note.OnHoldEnd(payload.result); } catch { }
                 try { handler?.OnFinalizeHold(note, payload.releaseSongPosMs, payload.pressSongPosMs); } catch { }
@@ -4066,7 +4070,8 @@ public class JudgmentManager : MonoBehaviour
                 }
                 if (payload.triggerHitSound) { try { handler?.PlayHeadSound(note, payload.inputSongPosMs, payload.result); } catch { } }
                 if (payload.triggerPopup) { ShowJudgementPopups(payload.buttonId, note.transform.position, payload.result, preciseHead, headTimingOffset); }
-                TryIncrementStats(payload.result, false, RecitalWeight(payload, true));
+                TryIncrementStats(payload.result, false, RecitalWeight(payload, true),
+                    note.NoteData);
                 RecordTimingOffsetIfNeeded(payload);
                 if (activeHoldStates.TryGetValue(note, out var state))
                 {
@@ -4098,7 +4103,8 @@ public class JudgmentManager : MonoBehaviour
                 ShowJudgementPopups(payload.buttonId, note.transform.position, payload.result, precise,
                     payload.isHoldExtra || payload.isSustainTick ? 0f : timingOffset);
             }
-            TryIncrementStats(payload.result, payload.isSustainTick, RecitalWeight(payload, true));
+            TryIncrementStats(payload.result, payload.isSustainTick, RecitalWeight(payload, true),
+                note.NoteData);
             RecordTimingOffsetIfNeeded(payload);
             if (_cachedDebugMode) { try { if (payload.isHoldExtra) { BuildLogger.Log($"[JMgr] ApplyJudgmentPayload: isHoldExtra for note={note?.name ?? "<null>"} res={payload.result} songPos={payload.inputSongPosMs}"); } } catch { } }
             // If this payload is an extra per-hold judgment, do not mark the note as judged/released.
@@ -4257,7 +4263,7 @@ public class JudgmentManager : MonoBehaviour
                 try { note.OnHoldStart(JudgmentResult.Perfect); } catch { }
                 Protection.SetProtection(note, GetSongPositionMs() + GetProtectionMs());
                 // stats: count as perfect hit for head
-                try { StatsManager.Instance?.Increment(JudgmentResult.Perfect); } catch { }
+                try { StatsManager.Instance?.Increment(JudgmentResult.Perfect, note.NoteData); } catch { }
                 try { RefreshHudStats(); } catch { }
             }
             catch { }
@@ -4272,7 +4278,7 @@ public class JudgmentManager : MonoBehaviour
                 // record timing offset if available
                 try { StatsManager.Instance?.RecordTimingOffset(accuracyMs, result); } catch { }
                 // increment counts / combo / score
-                try { StatsManager.Instance?.Increment(result); } catch { }
+                try { StatsManager.Instance?.Increment(result, note.NoteData); } catch { }
                 try { RefreshHudStats(); } catch { }
 
                 // play central hit sound for instantaneous judgments (suppress for end/tail judgments if needed)
@@ -4688,7 +4694,7 @@ public class JudgmentManager : MonoBehaviour
                             if (silentFillCount > 0)
                             {
                                 if (!note.IsTutorialDemo)
-                                    try { StatsManager.Instance?.IncrementMany(fillResult, silentFillCount); } catch { }
+                                    try { StatsManager.Instance?.IncrementManyTicks(fillResult, silentFillCount, nd); } catch { }
                                 _hudDirty = true;
                             }
                             // One visible payload is enough; the preceding results were
@@ -4790,7 +4796,7 @@ public class JudgmentManager : MonoBehaviour
                                 if (silentFillCount2 > 0)
                                 {
                                     if (!note.IsTutorialDemo)
-                                        try { StatsManager.Instance?.IncrementMany(fillResult2, silentFillCount2); } catch { }
+                                        try { StatsManager.Instance?.IncrementManyTicks(fillResult2, silentFillCount2, nd); } catch { }
                                     _hudDirty = true;
                                 }
                                 for (int mi2 = 0; mi2 < Mathf.Min(1, missing2); mi2++)

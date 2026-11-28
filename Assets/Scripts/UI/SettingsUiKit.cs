@@ -142,6 +142,139 @@ public static class SettingsUiKit
         return Store(key, texture, 24);
     }
 
+    /// <summary>
+    /// 柔邊貼圖的內縮：形狀的邊離貼圖邊緣幾個畫素，也就是柔邊最寬能有多寬。
+    /// </summary>
+    public const float SoftInset = 16f;
+
+    /// <summary>
+    /// 實心的柔邊光團：光池、餘光、投影都用它。
+    /// </summary>
+    /// <remarks>
+    /// 和 <see cref="GlowSprite"/> 同一個形狀，差別只在裡面是**填滿**的。光暈掛在
+    /// 自己照亮的那顆按鈕底下，所以中間要挖空；這一張是擺在東西**後面**的，中間
+    /// 挖空的話，一塊不透明的東西背後就會出現一圈甜甜圈。
+    /// </remarks>
+    public static Sprite SoftBlobSprite()
+    {
+        const string key = "SoftBlob";
+        if (Cache.TryGetValue(key, out Sprite cached) && cached != null) return cached;
+
+        const int size = 64;
+        const float radius = 10f;
+        const float sigma = 5.5f;
+        var texture = NewTexture(key, size);
+        var pixels = new Color[size * size];
+        float half = size * 0.5f;
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float d = RoundedDistance(x + 0.5f - half, y + 0.5f - half, half - SoftInset, radius);
+                float a = d <= 0f ? 1f : Mathf.Exp(-(d * d) / (2f * sigma * sigma));
+                pixels[y * size + x] = new Color(1f, 1f, 1f, a);
+            }
+        }
+        texture.SetPixels(pixels);
+        texture.Apply(false, false);
+        return Store(key, texture, 24);
+    }
+
+    /// <summary>
+    /// 從中央往兩側收乾的橫向漸層：沒有邊的一條帶子。
+    /// </summary>
+    /// <remarks>
+    /// <see cref="RuleSprite"/> 是反過來的（中間實、兩端淡出一小段），那是一條線；
+    /// 這一張整條都在變，用來畫訂口的暗、桌面的壓痕這種「越遠越沒有」的東西。
+    ///
+    /// 用餘弦而不是線性：線性的漸層在它結束的那個位置會留下一條看得見的折線 ——
+    /// 眼睛對亮度的**斜率**變化比對亮度本身敏感。餘弦兩端的斜率都是 0。
+    /// </remarks>
+    public static Sprite AxisFalloffSprite()
+    {
+        const string key = "AxisFalloff";
+        if (Cache.TryGetValue(key, out Sprite cached) && cached != null) return cached;
+
+        const int width = 256;
+        const int height = 4;
+        var texture = new Texture2D(width, height, TextureFormat.RGBA32, false)
+        {
+            name = key,
+            hideFlags = HideFlags.HideAndDontSave,
+            wrapMode = TextureWrapMode.Clamp,
+            filterMode = FilterMode.Bilinear,
+        };
+        var pixels = new Color[width * height];
+        for (int x = 0; x < width; x++)
+        {
+            float t = Mathf.Clamp01(Mathf.Abs((x + 0.5f) / width - 0.5f) * 2f);
+            float a = Mathf.Pow(0.5f + 0.5f * Mathf.Cos(Mathf.PI * t), 2f);
+            for (int y = 0; y < height; y++)
+                pixels[y * width + x] = new Color(1f, 1f, 1f, a);
+        }
+        texture.SetPixels(pixels);
+        texture.Apply(false, false);
+        var sprite = Sprite.Create(texture, new Rect(0f, 0f, width, height),
+            new Vector2(0.5f, 0.5f), 100f);
+        sprite.name = key;
+        Cache[key] = sprite;
+        return sprite;
+    }
+
+    /// <summary>
+    /// 有柔邊的菱形。
+    /// </summary>
+    /// <remarks>
+    /// uGUI 沒有抗鋸齒，所以「把一塊方形的圖轉 45 度」得到的是四條階梯 —— 而這種
+    /// 裝飾點通常只有十個畫素大，階梯就是它的全部。畫進貼圖裡，邊緣的過渡是採樣
+    /// 出來的，轉不轉就都不重要了。
+    /// </remarks>
+    public static Sprite DiamondSprite()
+    {
+        const string key = "Diamond";
+        if (Cache.TryGetValue(key, out Sprite cached) && cached != null) return cached;
+
+        const int size = 32;
+        var texture = NewTexture(key, size);
+        var pixels = new Color[size * size];
+        float half = size * 0.5f;
+        float reach = half - 1f;
+        float feather = 1.6f / reach;
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float d = (Mathf.Abs(x + 0.5f - half) + Mathf.Abs(y + 0.5f - half)) / reach;
+                float s = Mathf.Clamp01((1f - d) / feather);
+                pixels[y * size + x] = new Color(1f, 1f, 1f, s * s * (3f - 2f * s));
+            }
+        }
+        texture.SetPixels(pixels);
+        texture.Apply(false, false);
+        return Store(key, texture, 0);
+    }
+
+    /// <summary>
+    /// 套上一張九宮格柔邊貼圖，並且把柔邊調成 <paramref name="softness"/> 個版面單位寬。
+    /// </summary>
+    /// <remarks>
+    /// 九宮格的邊框是**貼圖裡的畫素數**，中間拉開多少都不會把它拉長 —— 這正是同
+    /// 一張 64x64 可以同時當 400 寬的相框陰影和 1900 寬的書本陰影的原因。要讓柔邊
+    /// 變寬變窄只能等比縮放整組邊框，也就是 <c>pixelsPerUnitMultiplier</c>。
+    ///
+    /// 呼叫端要記得：形狀的邊落在 rect 往內縮 <paramref name="softness"/> 的地方。
+    /// 想讓影子對齊一個 S 大的東西，rect 就要給 S + 2 x softness。
+    /// </remarks>
+    public static void ApplySoftEdge(Image image, Sprite sprite, float softness)
+    {
+        if (image == null || sprite == null) return;
+        image.sprite = sprite;
+        image.type = Image.Type.Sliced;
+        image.fillCenter = true;
+        image.pixelsPerUnitMultiplier = SoftInset / Mathf.Max(1f, softness);
+        image.raycastTarget = false;
+    }
+
     /// <summary>橫向的細線，兩端淡出（centre）或只往右淡出（left）。</summary>
     public static Sprite RuleSprite(bool fadeBothEnds)
     {
@@ -403,6 +536,31 @@ public static class SettingsUiKit
         rect.pivot = pivot;
         rect.anchoredPosition = position;
         rect.sizeDelta = size;
+    }
+
+    /// <summary>
+    /// Grows what a button catches without growing what it looks like.
+    /// </summary>
+    /// <remarks>
+    /// 手指的落點是一個直徑七八公釐的圓，不是一個點。但把按鈕**畫**大會把整列撐
+    /// 開，而且一排大方塊比小方塊更難讀 —— 「看得見的大小」和「按得到的大小」本
+    /// 來就是兩件事，uGUI 只是沒有分開來讓人設定。
+    ///
+    /// 做法是在按鈕底下墊一張完全透明、比本體大一圈的圖。事件系統會從被打中的那
+    /// 一張往上找處理者，找到的就是按鈕自己，所以不必多接任何一條線。
+    ///
+    /// 擴出去的那一圈不能大到和隔壁重疊：這裡的加減鈕中間隔著數值（220 單位以
+    /// 上），擴 12 單位離得遠得很。
+    /// </remarks>
+    public static void ExpandHitArea(Component target, float padX, float padY)
+    {
+        if (target == null || (padX <= 0f && padY <= 0f)) return;
+        var host = target.transform as RectTransform;
+        if (host == null) return;
+        RectTransform pad = CreateRect("TouchPad", host);
+        Stretch(pad, -padX, -padY, -padX, -padY);
+        AddImage(pad.gameObject, null, new Color(0f, 0f, 0f, 0f), true);
+        pad.SetAsFirstSibling();
     }
 
     public static Image AddImage(GameObject target, Sprite sprite, Color colour, bool raycast)

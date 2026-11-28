@@ -10,6 +10,7 @@ using UnityEngine.UI;
 public static class ClassicalBookUITheme
 {
     private static TMP_FontAsset elegantFont;
+    private static TMP_FontAsset scriptFont;
     private static TMP_FontAsset traditionalCjkFont;
     private static TMP_FontAsset simplifiedCjkFont;
     private static TMP_FontAsset japaneseFont;
@@ -74,10 +75,17 @@ public static class ClassicalBookUITheme
         header.characterSpacing = 5f;
         header.alignment = TextAlignmentOptions.Center;
 
-        TextMeshProUGUI subtitle = AddText(backdrop, "BookSubtitle", "—  SELECT MUSIC / MUSICAL SCORE ARCHIVE  —", 16f,
-            MutedInk, FontStyles.Normal);
+        // 副標兩端原本各掛一根破折號。那兩槓是在替版面說「這一行是附屬的」，
+        // 但附屬關係已經由上面那行的字級（34 對 16）和顏色（墨對淡墨）說完了，
+        // 破折號只是把同一句話再講一次，而且是用字元講的。
+        //
+        // 拿掉之後要補的不是另一個裝飾，是**字距**：字距拉開的一行小字讀起來
+        // 就是題頭，這是銅版書名頁的做法，也是這一頁其他地方（書名、題署）已經
+        // 在用的那一個。
+        TextMeshProUGUI subtitle = AddText(backdrop, "BookSubtitle",
+            "SELECT MUSIC / MUSICAL SCORE ARCHIVE", 16f, MutedInk, FontStyles.Normal);
         SetRect(subtitle.rectTransform, new Vector2(0.5f, 1f), new Vector2(700f, 36f), new Vector2(0f, -127f));
-        subtitle.characterSpacing = 3f;
+        subtitle.characterSpacing = 7f;
         subtitle.alignment = TextAlignmentOptions.Center;
         if (cleanOuterTop)
         {
@@ -477,6 +485,33 @@ public static class ClassicalBookUITheme
     /// appearance to the selected UI language. Song titles, artists and category
     /// names can legitimately remain Japanese or Traditional Chinese in every UI.
     /// </summary>
+    /// <summary>
+    /// The engraver's hand: a copperplate script, for things written onto the
+    /// page rather than printed on it.
+    /// </summary>
+    /// <remarks>
+    /// 銅版體正是這整套介面在模仿的那種雕版印刷的手寫字，所以它不是一個裝飾性的
+    /// 選擇，是同一個年代的另一支筆。目前只有難度那一行在用：那一行說的是「這一
+    /// 份譜是哪一個難度」，像是演奏者自己在扉頁上註記的一句話。
+    ///
+    /// 它沒有中文字。曲庫裡出現非拉丁的難度名時，靠 fallback 退回正文那一套 ——
+    /// 退回去只是字體不統一，沒有 fallback 會是一排豆腐。
+    /// </remarks>
+    public static TMP_FontAsset GetScriptFont()
+    {
+        if (scriptFont != null) return scriptFont;
+        Font source = Resources.Load<Font>("Fonts & Materials/PinyonScript-Regular");
+        if (source == null) return null;
+        scriptFont = CreateDynamicFont(source, "Pinyon Script (Runtime)");
+        if (scriptFont != null && scriptFont.fallbackFontAssetTable != null)
+        {
+            TMP_FontAsset body = ResolveElegantFont(null);
+            if (body != null) scriptFont.fallbackFontAssetTable.Add(body);
+            if (traditionalCjkFont != null) scriptFont.fallbackFontAssetTable.Add(traditionalCjkFont);
+        }
+        return scriptFont;
+    }
+
     public static void ApplyContentFont(TextMeshProUGUI text)
     {
         if (text == null) return;
@@ -549,8 +584,25 @@ public static class ClassicalBookUITheme
 
             if (traditionalCjkFont == null)
             {
-                Font source = Resources.Load<Font>("Fonts & Materials/SourceHanSansTC-Bold");
-                traditionalCjkFont = CreateDynamicFont(source, "Source Han Sans TC (Runtime)");
+                // **宋體，不是黑體。**
+                //
+                // 這整套介面是一本書：紙、金線、磨損的版框，拉丁字用的是襯線的
+                // Zen Antique。而中文一直是黑體粗體 —— 同一行「NOSTALGIA ·
+                // 演奏會評鑑」裡，兩邊是兩套完全不同的字，而且黑體那套在做舊的紙
+                // 上又重又方。使用者說的「字體粗糙」就是這件事，不是鋸齒。
+                //
+                // 還有一個不明顯的後果：`ApplyLocalizedFont` 是**整行**換字型的，
+                // 所以只要句子裡有一個中文字，連拉丁的部分都會被拉去用中文字型的
+                // 拉丁字面。換成宋體之後這反而變成好事 —— Noto Serif TC 的拉丁本
+                // 身就是襯線，整行是同一套。
+                //
+                // 授權：Noto Serif TC 是 SIL OFL，可以內建（同資料夾的
+                // NotoSansCJK-LICENSE.txt 就是這一份）。檔案是從可變字型抽出
+                // wght=600 的靜態實例 —— 原檔的預設實例是 ExtraLight，直接匯進來
+                // 會細到看不見。
+                Font source = Resources.Load<Font>("Fonts & Materials/NotoSerifTC-SemiBold")
+                    ?? Resources.Load<Font>("Fonts & Materials/SourceHanSansTC-Bold");
+                traditionalCjkFont = CreateDynamicFont(source, "Noto Serif TC (Runtime)");
             }
             if (simplifiedCjkFont == null)
             {
@@ -678,6 +730,19 @@ public static class ClassicalBookUITheme
         return ResolveElegantFont(null);
     }
 
+    /// <summary>
+    /// 假粗體要推多少。TMP 的預設是 0.75。
+    /// </summary>
+    /// <remarks>
+    /// 這裡每一份字型檔都**只有一個字重**，所以畫面上每一個 `FontStyles.Bold`
+    /// 都是 TMP 自己把 SDF 往外推出來的。0.75 推得很兇：襯線的細腳和中文的撇捺
+    /// 被推粗之後，邊緣就毛了 —— 難度那一行「REAL · Lv. 15」看起來粗糙就是這個。
+    ///
+    /// 0.42 還讀得出是粗體，但不會把筆畫的末端推成一團。真正要解決得換一份有
+    /// 粗體的字型檔，那是另一回事。
+    /// </remarks>
+    private const float FauxBoldWeight = 0.42f;
+
     private static TMP_FontAsset CreateDynamicFont(Font source, string assetName)
     {
         if (source == null) return null;
@@ -686,6 +751,7 @@ public static class ClassicalBookUITheme
         asset.name = assetName;
         asset.atlasPopulationMode = AtlasPopulationMode.Dynamic;
         asset.isMultiAtlasTexturesEnabled = true;
+        asset.boldStyle = FauxBoldWeight;
         return asset;
     }
 
@@ -1033,17 +1099,29 @@ public static class ClassicalBookUITheme
                 {
                     float broad = SurfaceNoise.Lattice(x, y, 0.022f, 41, size);
                     float fine = SurfaceNoise.Lattice(x, y, 0.115f, 83, size);
-                    // 雲：紙漿聚散不勻，這是最大片的那一層。
-                    float cloud = SurfaceNoise.Lattice(x, y, 0.0085f, 217, size);
+                    // 雲：紙漿聚散不勻。
+                    //
+                    // **0.0156 不是 0.0085，而且權重只剩 0.036。** 0.0085 在 256 的
+                    // tile 上是 round(256*0.0085) = **2 格** —— 整張貼圖的大結構只有
+                    // 四顆 128 像素的團塊，而它佔掉全場 4.97 級對比裡的 3.88 級。一
+                    // 張 855x937 的書頁要鋪 3.3 x 3.7 次，所以那四顆會原封不動地出現
+                    // 十二遍：螢幕上看到的不是紙漿，是壁紙的接縫。
+                    //
+                    // 收成 4 格（64 像素）、權重砍到 0.036 之後，降到 64 像素一格再
+                    // 量，對比從 3.12 級掉到 1.56 級 —— 會被認出來的那一段少了一半，
+                    // 細的部分（纖維、簾紋）一級都沒動。大片的明暗改由
+                    // <see cref="AgedPaperGraphic"/> 給，它是一塊面板畫一次的，不重複。
+                    float cloud = SurfaceNoise.Lattice(x, y, 0.0156f, 217, size);
                     // 簾紋：抄紙的簾子壓出來的細橫線。0.613592 = 25 個整數週期 / 256
                     // （原本 0.62 是 25.26 個，橫向接縫差 94°）。
                     float laid = Mathf.Sin(y * 0.613592f + broad * 2.2f) * 0.5f + 0.5f;
                     // 纖維：斜著走的短纖，靠兩個不同頻率的雜訊相乘挑出來。
                     float fibre = Mathf.Clamp01(fine * SurfaceNoise.Lattice(x + y, y - x, 0.075f, 334, size) * 2.1f);
 
-                    // 0.908343 不是 0.965：權重收到六成之後場的均值會從 0.857 漂到
-                    // 0.914，而書頁的 tint 是對著舊均值挑的，不壓回去整本書會亮 6.6%。
-                    float value = 0.908343f - cloud * 0.096f - laid * 0.0168f - fibre * 0.045f
+                    // 0.886142 不是 0.965：權重收到六成、雲又再收一次之後，場的均值
+                    // 會往上漂，而書頁的 tint 是對著舊均值挑的，不壓回去整本書會變亮。
+                    // 這個常數是解出來的，解完場均值還是 0.8568（<see cref="PaperMean"/>）。
+                    float value = 0.886142f - cloud * 0.036f - laid * 0.0168f - fibre * 0.045f
                                   + broad * 0.027f;
                     value = Mathf.Clamp01(centre + (Mathf.Clamp01(value) - mean) * gain);
 
@@ -1212,6 +1290,13 @@ public static class ClassicalBookUITheme
     /// which is exactly the topology of crazing -- and it costs one noise sample
     /// rather than a Voronoi diagram.
     /// </remarks>
+    /// <summary>封面場的均值。深色 tint 的亮度是照這個挑的，改了整排書會變色。</summary>
+    public const float CoverMean = 0.871803f;
+    /// <summary>龜裂層自己的均值，用來把它置中（它只會變暗，不像其他層對稱）。</summary>
+    private const float CoverCrackMean = 0.1482f;
+    /// <summary>解出來的底數：夾掉最亮的 1.5% 之後場均值剛好回到 <see cref="CoverMean"/>。</summary>
+    private const float CoverBase = 0.869082f;
+
     public static Sprite GetCoverTextureSprite()
     {
         if (coverTextureSprite != null) return coverTextureSprite;
@@ -1260,10 +1345,29 @@ public static class ClassicalBookUITheme
                     crack = Mathf.Max(crack, Mathf.Clamp01(1f - Mathf.Abs(field - target) / slope / 0.8f));
                 }
 
-                // 底紋的權重收到 0.65：晶格場的對比是舊 Perlin 的 2.2 倍，原權重會把
-                // 封面變成花崗岩。龜裂現在是看得見的，底不需要再搶戲。
-                float value = 0.995f - (cloud * 0.085f + mottle * 0.105f + grain * 0.065f
-                                        + tooth * 0.075f) * 0.65f - crack * 0.13f;
+                // ── 權重 ──────────────────────────────────────────────────
+                // **每一層都是有正有負的。** 原本寫成「白底減掉各層」，而底色已經
+                // 是 0.995 —— 往上沒有餘裕，所以任何一層想加重，整張貼圖就會先被
+                // 1.0 夾掉。結果是這張封面只能往暗的方向抖，抖幅還被鎖死。
+                //
+                // 這張貼圖是鋪在**染過色的深色紙板**上的：曲目卡的 tint 大約 0.26，
+                // 舊的權重在上面只剩 8-bit 的 **2.78 級**，低於這個專案自己訂的 4
+                // 級下限 —— 螢幕上就是一塊平的棕色。改成繞著均值（CoverMean）加減
+                // 之後是 **5.63 級**，而且重量全押在**細**的那幾層。
+                //
+                // 為什麼是細層：貼圖在一張 600x500 的卡上要鋪 2.3 x 2.0 次。把雲和
+                // 斑（85px／21px）加重，看到的是同一塊污漬出現四遍；把紙面顆粒和
+                // 龜裂（2.3px／1.6px）加重，看到的是材質。實測降到 32px 一格再量，
+                // 對比只從 0.81 級動到 0.93 級 —— 會被認出來的那一段幾乎沒變。
+                //
+                // CoverBase 是解出來的：夾掉最亮的 1.5% 之後，場的均值要**剛好**還
+                // 是 0.871803，不然整排書會跟著變亮或變暗。
+                float value = CoverBase
+                              - (cloud - 0.5f) * 0.05f
+                              - (mottle - 0.5f) * 0.07f
+                              - (grain - 0.5f) * 0.12f
+                              - (tooth - 0.5f) * 0.16f
+                              - (crack - CoverCrackMean) * 0.26f;
                 value = Mathf.Clamp01(value);
                 pixels[y * size + x] = new Color(value, value * 0.992f, value * 0.975f, 1f);
             }
