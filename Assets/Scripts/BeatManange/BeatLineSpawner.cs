@@ -1,4 +1,4 @@
-using UnityEngine;
+﻿using UnityEngine;
 using UnityEngine.SceneManagement;
 
 public class BeatLineSpawner : MonoBehaviour
@@ -50,6 +50,8 @@ public class BeatLineSpawner : MonoBehaviour
         this.conductor = conductor;
         this.nextBeatIndex = 0;
         this.isInitialized = true;
+        // 和 NoteSpawner 同一個理由：上一首的暫停不該讓這一首沒有小節線。
+        if (!enabled) enabled = true;
         if (negativeBeats == null)
         {
             negativeBeats = new System.Collections.Generic.List<float>(64);

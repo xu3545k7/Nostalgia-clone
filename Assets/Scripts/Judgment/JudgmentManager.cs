@@ -606,7 +606,7 @@ public class JudgmentManager : MonoBehaviour
         public void ProcessButtonPress(int buttonId, float songPosOverride = float.NaN,
             long inputEventId = 0)
         {
-            long costStart = JudgeCostProbe.Begin();
+            long costStart = JudgeCostProbe.BeginPress();
             try
             {
                 bool hasOverride = !float.IsNaN(songPosOverride) && !float.IsInfinity(songPosOverride);
@@ -647,16 +647,20 @@ public class JudgmentManager : MonoBehaviour
                 if (_inputProtection.IsConsumed(buttonId, curFrame, inputEventId)) return;
                 RememberPressForMelody(buttonId, songPos);
                 CheckRecitalMistouch(buttonId, songPos);
+                JudgeCostProbe.Mark("pre");
                 // ─────────────────────────────────────────────────────────────────────
                 ProcessOverlappedJudgmentSuppressions(songPos);
+                JudgeCostProbe.Mark("suppress");
                 if (TryResumeActiveHold(buttonId, songPos, curFrame, inputEventId)) return;
                 if (TryRecoverMissedHold(buttonId, songPos, curFrame, inputEventId)) return;
+                JudgeCostProbe.Mark("hold");
                 var chatterExclusions = GetSpatialStopExcludedLanes(songPos);
                 if (_inputProtection.IsChatterBlocked(buttonId, songPos, chatterExclusions))
                 {
                     return;
                 }
                 NoteController gestureHead = RegisterGestureInput(buttonId, songPos);
+                JudgeCostProbe.Mark("gesture");
                 if (gestureHead != null)
                 {
                     if (!TryCoJudge(gestureHead, buttonId, songPos))
@@ -703,9 +707,11 @@ public class JudgmentManager : MonoBehaviour
                     }
                 }
                 catch { }
+                JudgeCostProbe.Mark("soft");
 
                 // Then continue normal single-note matching for non-soft notes
                 var c = FindBestNote(buttonId, songPos, goodMs);
+                JudgeCostProbe.Mark("find");
                 if (c == null)
                 {
                     if (TryRecoverMissedHold(buttonId, songPos, curFrame, inputEventId)) return;
@@ -977,6 +983,7 @@ public class JudgmentManager : MonoBehaviour
             float songPos = pressSongPos;
             if (countMatch) MistouchProbe.Matched();
             try { PianoKeysound.PlayJudgedNote(c, buttonId); } catch { }
+            JudgeCostProbe.Mark("sound");
             // 擦碰吸收本來也掛在 payload 上，於是同樣被押後。押後的吸收永遠來不及
             // ——擦到隔壁鍵的那一下照樣會響。配對成立的當下就吃掉它才有意義。
             try { ClaimNote(c.NoteData, buttonId, songPos, c.NoteData != null ? c.NoteData.startTime : songPos); } catch { }
@@ -1021,7 +1028,9 @@ public class JudgmentManager : MonoBehaviour
             payload.headTargetTimeMs = nd != null ? nd.startTime : songPos;
             payload.headAbsoluteOffsetMs = Mathf.Abs((nd != null ? nd.startTime : songPos) - songPos);
             payload.hasHeadTiming = nd != null;
+            JudgeCostProbe.Mark("judge");
             Protection.ResolveHeadJudgment(c, payload, nowSongPos, true, GetNearbyNotes(nowSongPos), goodMs, ApplyJudgmentPayload);
+            JudgeCostProbe.Mark("apply");
             // ── 100ms co-judge check ──────────────────────────────────────────
             if (!TryCoJudge(c, buttonId, songPos)) ConsumeInputForNote(buttonId, curFrame, pressSongPos, inputEventId);
             // ─────────────────────────────────────────────────────────────────

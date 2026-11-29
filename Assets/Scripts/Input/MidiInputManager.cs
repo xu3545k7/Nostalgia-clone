@@ -392,6 +392,15 @@ public class MIDIInputManager : MonoBehaviour
 
         if (!ShouldAcceptMidi() || note < 0 || note >= MidiNoteCount || velocity <= 0f) return;
 
+        // 刷鍵校正畫面開著的時候，這一下只屬於它：還沒校正好的對應表查出來的道
+        // 本來就是錯的，不能拿去操作底下的畫面。放在力度地板前面 —— 刷鍵擦得很輕，
+        // 擦到也證明那顆鍵存在。
+        if (MidiSweepCalibrationOverlay.IsOpen)
+        {
+            MidiSweepCalibrationOverlay.Feed(note, true);
+            return;
+        }
+
         // 力度地板。鬆彈簧鍵盤的擦碰幾乎都落在很低的力度，這是最直接的一刀。
         var inputSettings = SettingsManager.Instance;
         if (inputSettings != null && velocity * 127f < inputSettings.MinNoteOnVelocity)
@@ -577,6 +586,7 @@ public class MIDIInputManager : MonoBehaviour
     private void HandleNativeNoteOff(MidiChannel channel, int note)
     {
         if (!ShouldAcceptMidi() || note < 0 || note >= MidiNoteCount) return;
+        if (MidiSweepCalibrationOverlay.IsOpen) MidiSweepCalibrationOverlay.Feed(note, false);
 
         int channelIndex = GetChannelIndex(channel);
         if (channelIndex < 0) return;

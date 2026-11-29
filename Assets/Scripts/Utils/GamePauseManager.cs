@@ -44,6 +44,15 @@ public class GamePauseManager : MonoBehaviour
 
     private bool _noteSpawnerEnabled;
     private bool _beatSpawnerEnabled;
+
+    /// <summary>已經停過了、還沒復原。</summary>
+    /// <remarks>
+    /// 暫停畫面開著的時候再按一次右鍵／暫停鈕，<see cref="ShowPauseOverlay"/> 會再叫
+    /// 一次 <see cref="PauseGame"/>。以前第二次會把「原本開著嗎」重記成**關著**（因為第
+    /// 一次已經關掉了），音訊清單也被清成空的；離開時照那份記錄復原，音符產生器就被
+    /// 「復原」成關著 —— 下一首整首沒有音符。停過就不再停第二次。
+    /// </remarks>
+    private bool _isPaused;
     // keep references to the specific spawners we disabled so we can restore them
     private NoteSpawner _noteSpawnerRef;
     private BeatLineSpawner _beatSpawnerRef;
@@ -80,6 +89,8 @@ public class GamePauseManager : MonoBehaviour
     public void PauseGame(Conductor conductor)
     {
         if (conductor == null) return;
+        if (_isPaused) return;
+        _isPaused = true;
         try
         {
             var ns = FindAnyObjectByType<NoteSpawner>();
@@ -162,6 +173,7 @@ public class GamePauseManager : MonoBehaviour
     /// </remarks>
     public void RestoreAfterPause()
     {
+        _isPaused = false;
         try
         {
             if (_pausedVideo != null)

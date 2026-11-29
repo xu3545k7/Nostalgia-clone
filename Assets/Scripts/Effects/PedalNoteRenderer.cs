@@ -558,6 +558,16 @@ public sealed class PedalNoteRenderer : MonoBehaviour
             return;
         }
 
+        // 池子先補滿，一幀補一個。以前是「畫面上要畫第 N 個才建第 N 個」，而建一個
+        // 要好幾個 GameObject 加 Mesh —— 踏板密的段落一出現，那一幀就卡 20ms 上下
+        // （log 裡 pedalFx=17.6ms / 21.1ms 就是這個）。補在前導那幾秒，曲子裡就不會再建。
+        // 材質還沒好之前不補：建出來的會永遠少掉那一層。
+        if (pool.Count < MaxVisible && VelocityHalo.Material != null &&
+            VelocityHalo.AdditiveMaterial != null)
+        {
+            Rent(pool.Count).Object.SetActive(false);
+        }
+
         // 拋物線模式下，踏板和音符用同一個生成距離——不然音符還沒出現，
         // 踏板已經在跑道深處了。
         SettingsManager arcSettings = SettingsManager.Instance;

@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 
 /// <summary>
 /// 判定本身花多少 CPU：每一次按鍵、每一格判定更新。
@@ -25,14 +25,61 @@ public static class JudgeCostProbe
     private static long updateTicks;
     private static long updateMaxTicks;
 
+    // ── 單一按鍵的分段 ──────────────────────────────────────────────────
+    // max 只說「有一下很慢」，不說慢在哪。慢的那一下把各段花的時間記下來，
+    // 跟著每秒的報告印一行 [JudgeCost slow]，下一次就知道該修哪一段。
+    private const double SlowPressMs = 4.0;
+    private const int MaxMarks = 12;
+    private static readonly string[] markNames = new string[MaxMarks];
+    private static readonly long[] markTicks = new long[MaxMarks];
+    private static int markCount;
+    private static long pressStartTicks;
+    private static string slowReport;
+    private static long slowReportTicks;
+
     public static long Begin() => Stopwatch.GetTimestamp();
+
+    /// <summary>按鍵開始：清掉上一下的分段。</summary>
+    public static long BeginPress()
+    {
+        markCount = 0;
+        pressStartTicks = Stopwatch.GetTimestamp();
+        return pressStartTicks;
+    }
+
+    /// <summary>標一個分段的結尾（從上一個標記或按鍵開始算起）。</summary>
+    public static void Mark(string name)
+    {
+        if (markCount >= MaxMarks) return;
+        markNames[markCount] = name;
+        markTicks[markCount] = Stopwatch.GetTimestamp();
+        markCount++;
+    }
 
     public static void EndPress(long startTicks)
     {
-        long spent = Stopwatch.GetTimestamp() - startTicks;
+        long now = Stopwatch.GetTimestamp();
+        long spent = now - startTicks;
         pressCount++;
         pressTicks += spent;
         if (spent > pressMaxTicks) pressMaxTicks = spent;
+
+        // 只留這一秒裡最慢的那一下。
+        if (spent * TicksToMs >= SlowPressMs && spent > slowReportTicks && startTicks == pressStartTicks)
+        {
+            slowReportTicks = spent;
+            var b = new System.Text.StringBuilder(160);
+            b.Append("[JudgeCost slow] ").Append((spent * TicksToMs).ToString("0.00")).Append("ms =");
+            long prev = startTicks;
+            for (int i = 0; i < markCount; i++)
+            {
+                b.Append(' ').Append(markNames[i]).Append('=')
+                 .Append(((markTicks[i] - prev) * TicksToMs).ToString("0.00"));
+                prev = markTicks[i];
+            }
+            b.Append(" rest=").Append(((now - prev) * TicksToMs).ToString("0.00"));
+            slowReport = b.ToString();
+        }
     }
 
     public static void EndUpdate(long startTicks)
@@ -59,6 +106,12 @@ public static class JudgeCostProbe
         }
         pressCount = updateCount = 0;
         pressTicks = pressMaxTicks = updateTicks = updateMaxTicks = 0;
+        if (slowReport != null)
+        {
+            b.Append('\n').Append(slowReport);
+            slowReport = null;
+            slowReportTicks = 0;
+        }
         return b.ToString();
     }
 }

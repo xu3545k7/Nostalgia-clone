@@ -334,7 +334,7 @@ public class SongSelectionManager : MonoBehaviour
         !difficultyLaunchInProgress && !carouselTransitioning && !settingsGameplayPreviewRunning &&
         !(ChartOverviewViewer.Instance != null && ChartOverviewViewer.Instance.IsOpen) &&
         !SongScoreBookOverlay.IsOpen && !SyllabusBookOverlay.IsOpen &&
-        !RatingDetailOverlay.IsOpen;
+        !RatingDetailOverlay.IsOpen && !MidiSweepCalibrationOverlay.IsOpen;
 
     /// <summary>分類選單（抽屜）現在拉下來了嗎。</summary>
     public bool CategoryMenuOpen => groupingBar.IsBuilt && groupingBar.IsPopupOpen;

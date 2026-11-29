@@ -1,7 +1,7 @@
 ﻿using UnityEngine;
 
 [System.Serializable]
-public enum InputModeType { Keyboard, MIDI, MidiKeyboard }
+public enum InputModeType { Keyboard, MIDI, MidiKeyboard, MidiAdaptive }
 
 [System.Serializable]
 public enum VisualLayoutMode { General, Piano88 }
@@ -127,6 +127,9 @@ public class GameSettings
 
     [Header("Input Mode")]
     public InputModeType inputMode = InputModeType.Keyboard;
+
+    [Tooltip("MidiAdaptive: the MIDI note for each of the 28 lanes, picked from a key sweep. -1 = lane unused. Empty = not calibrated.")]
+    public int[] midiAdaptiveLaneNotes = new int[0];
 
     [Header("Visual Layout")]
     [Tooltip("General keeps the classic 28-lane layout. Piano88 expands note visuals across 88 piano keys when pitch data exists.")]
@@ -461,6 +464,27 @@ public class SettingsManager : MonoBehaviour
         {
             gameSettings.inputMode = mode;
         }
+    }
+
+    /// <summary>
+    /// 自適應 MIDI 每一道對到的音（長度 28，-1 是沒有鍵的道）；還沒刷過鍵回傳 null。
+    /// </summary>
+    public int[] MidiAdaptiveLaneNotes
+    {
+        get
+        {
+            int[] notes = gameSettings != null ? gameSettings.midiAdaptiveLaneNotes : null;
+            return notes != null && notes.Length == 28 ? notes : null;
+        }
+    }
+
+    /// <summary>存下一次刷鍵挑出來的 28 道。</summary>
+    public void SetMidiAdaptiveLaneNotes(int[] laneNotes)
+    {
+        if (gameSettings == null) gameSettings = new GameSettings();
+        gameSettings.midiAdaptiveLaneNotes = laneNotes != null
+            ? (int[])laneNotes.Clone() : new int[0];
+        SaveSettings();
     }
 
     public void SetVisualLayoutMode(VisualLayoutMode mode)

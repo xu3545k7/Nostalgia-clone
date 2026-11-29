@@ -153,6 +153,13 @@ public class NoteSpawner : MonoBehaviour{
         }
         this.nextNoteIndex = 0;
         this.isInitialized = true;
+        // 新的一首一定要生音符。上一首留下來的暫停狀態（或任何把它關掉沒開回來的
+        // 路徑）不該讓下一首整首空白 —— 那種壞法 Update 根本不跑，連 blocked 都不會印。
+        if (!enabled)
+        {
+            Debug.LogWarning("[NoteSpawner] 開新的一首時發現自己是關著的，重新打開。");
+            enabled = true;
+        }
         // Ensure container is valid and in the same scene; otherwise, fallback to self
         if (noteContainer == null || !noteContainer.gameObject.scene.IsValid() || noteContainer.gameObject.scene != gameObject.scene)
         {

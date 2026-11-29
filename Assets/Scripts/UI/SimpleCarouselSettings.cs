@@ -587,8 +587,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
     {
         settings = new SettingData[]
         {
-            new SettingData { title = "Input Mode", value = 0f, min = 0f, max = 2f, step = 1f, unit = "",
-                discreteLabels = new[] { "Keyboard", "MIDI (Legacy)", "MIDI Keyboard" } },
+            new SettingData { title = "Input Mode", value = 0f, min = 0f, max = 3f, step = 1f, unit = "",
+                discreteLabels = new[] { "Keyboard", "MIDI (Legacy)", "MIDI Keyboard", "MIDI (Adaptive)" } },
             new SettingData { title = "Hit Sound Volume", value = 0.3f, min = 0f, max = 1f, step = 0.05f, unit = "%", isPercentage = true },
             new SettingData { title = "Music Volume", value = 0.8f, min = 0f, max = 1f, step = 0.05f, unit = "%", isPercentage = true },
             new SettingData { title = "Piano Volume", value = 0.8f, min = 0f, max = 1f, step = 0.05f, unit = "%", isPercentage = true },
@@ -1095,7 +1095,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         SettingsManager manager = SettingsManager.Instance;
         if (manager == null || settings == null) return;
 
-        settings[InputModeIndex].value = Mathf.Clamp((int)manager.InputMode, 0, 2);
+        settings[InputModeIndex].value = Mathf.Clamp((int)manager.InputMode, 0, 3);
         settings[HitSoundVolumeIndex].value = manager.HitSoundVolume;
         settings[MusicVolumeIndex].value = manager.MusicVolume;
         settings[PianoVolumeIndex].value = manager.PianoVolume;
@@ -1174,9 +1174,17 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         switch (currentIndex)
         {
             case InputModeIndex:
-                manager.SetInputMode((InputModeType)Mathf.Clamp(
-                    Mathf.RoundToInt(settings[InputModeIndex].value), 0, 2));
+            {
+                var mode = (InputModeType)Mathf.Clamp(
+                    Mathf.RoundToInt(settings[InputModeIndex].value), 0, 3);
+                bool enteringAdaptive = mode == InputModeType.MidiAdaptive &&
+                    manager.InputMode != mode;
+                manager.SetInputMode(mode);
+                // 切到「自適應」就直接打開刷鍵畫面：這個模式唯一要玩家做的事就是
+                // 刷一遍鍵。換了一把琴，切走再切回來就能重刷。
+                if (enteringAdaptive) MidiSweepCalibrationOverlay.Open();
                 break;
+            }
             case HitSoundVolumeIndex:
                 manager.SetHitSoundVolume(settings[HitSoundVolumeIndex].value);
                 break;
@@ -1605,10 +1613,10 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             : IsChinese ? "建立分類" : "Create Category";
 
         settings[InputModeIndex].discreteLabels = simplified
-            ? new[] { "键盘", "MIDI（原配置）", "MIDI 键盘" }
+            ? new[] { "键盘", "MIDI（原配置）", "MIDI 键盘", "MIDI（自适应）" }
             : zh
-                ? new[] { "鍵盤", "MIDI（原配置）", "MIDI 鍵盤" }
-                : new[] { "Keyboard", "MIDI (Legacy)", "MIDI Keyboard" };
+                ? new[] { "鍵盤", "MIDI（原配置）", "MIDI 鍵盤", "MIDI（自適應）" }
+                : new[] { "Keyboard", "MIDI (Legacy)", "MIDI Keyboard", "MIDI (Adaptive)" };
         SetOnOffLabels(DebugModeIndex, zh);
         SetOnOffLabels(PianoPreviewIndex, zh);
         settings[VisualLayoutModeIndex].minLabel = zh ? "一般" : "General";
