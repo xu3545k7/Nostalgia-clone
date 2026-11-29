@@ -193,11 +193,10 @@ public class ResultsScreen : MonoBehaviour
     private TextMeshProUGUI songTitleText;
     private TextMeshProUGUI authorText;
     private RectTransform authorRule;
-    private RectTransform difficultyRow;
-    private TextMeshProUGUI difficultyLevelText;
     private RectTransform authorRuleLeft;
     private RectTransform authorRuleRight;
-    private TextMeshProUGUI difficultyText;
+    /// <summary>左上角垂下來的那條書籤：這一局打的是哪一階、幾級。</summary>
+    private SongLevelRibbon levelRibbon;
     private TextMeshProUGUI rankText;
     private TextMeshProUGUI achievementText;
     private TextMeshProUGUI maxComboText;
@@ -459,10 +458,17 @@ public class ResultsScreen : MonoBehaviour
             "NOSTALGIA  ·  演奏紀錄", "NOSTALGIA  ·  演奏记录", "NOSTALGIA  ·  PERFORMANCE RECORD"), 20f, Gold, FontStyles.SmallCaps);
         SetRect(recordKickerText.rectTransform, new Vector2(0.5f, 1f), new Vector2(610f, 34f), new Vector2(0f, -57f));
 
+        // 字框 360 不是 610：左上角現在掛著書籤，而它的右緣落在 -187.5。
+        //
+        // 框留 610 的話，**只有長曲名會出事**：短的根本碰不到書籤，長的被自動縮放
+        // 攤滿整個框，前幾個字正好躲到絲帶底下。這個曲庫裡十分之一的曲名長到會
+        // 發生這件事（量過 101 首），而「長名字才看不到開頭」是最難被發現的那種壞。
+        //
+        // 框收窄換來的是長名字縮得更小（下限一起從 24 放到 20），那是看得見的代價。
         songTitleText = AddText("SongTitle", page, "SONG TITLE", 39f, Ink, FontStyles.Bold);
-        SetRect(songTitleText.rectTransform, new Vector2(0.5f, 1f), new Vector2(610f, 72f), new Vector2(0f, -112f));
+        SetRect(songTitleText.rectTransform, new Vector2(0.5f, 1f), new Vector2(360f, 72f), new Vector2(0f, -112f));
         songTitleText.enableAutoSizing = true;
-        songTitleText.fontSizeMin = 24f;
+        songTitleText.fontSizeMin = 20f;
         songTitleText.fontSizeMax = 39f;
         songTitleText.overflowMode = TextOverflowModes.Ellipsis;
 
@@ -484,12 +490,12 @@ public class ResultsScreen : MonoBehaviour
             out authorRuleLeft, out authorRuleRight);
         authorText = AddText("Author", page, "ARTIST", 21f, MutedInk, FontStyles.Normal);
         authorText.characterSpacing = 4f;
-        SetRect(authorText.rectTransform, new Vector2(0.5f, 1f), new Vector2(455f, 34f),
+        SetRect(authorText.rectTransform, new Vector2(0.5f, 1f), new Vector2(350f, 34f),
             new Vector2(0f, AuthorY));
-        // 長名字要縮，不要跑到線上。斷口最寬只到 575-100，所以字框給 455：
-        // 兩個數字緁起來才能保證「字永遠在缺口裡面」。
+        // 長名字要縮，不要跑到線上。斷口最寬只到 575-100；字框再收到 350 是為了
+        // 書籤（右緣 -187.5，字框的左緣要離它一點，不是貼著），理由和曲名那邊同一個。
         authorText.enableAutoSizing = true;
-        authorText.fontSizeMin = 15f;
+        authorText.fontSizeMin = 14f;
         authorText.fontSizeMax = 21f;
         FitAuthorRule();
 
@@ -517,49 +523,20 @@ public class ResultsScreen : MonoBehaviour
         coverRawImage.raycastTarget = false;
         coverRawImage.gameObject.SetActive(false);
 
-        // 難度和等級之間不放分隔符號。
+        // 難度和等級掛回左上角，當一條從書頭垂下來的書籤。
         //
-        // 「REAL · Lv. 15」裡那個點在做的是分隔，而分隔是**版面**的工作，不是
-        // 字元的。點和前後的距離、它的大小、它在哪一條基線上，全由字型決定，
-        // 版面一個都碰不到；而且它和旁邊的字同一個顏色、同一個字級，所以它不是
-        // 在分開兩樣東西，只是在那兩樣東西中間多放了一個東西。
+        // 原本是頁底一行銅版書寫體的「Real  15」。那一行的問題不在它好不好看，
+        // 在**沒有人會往那裡看**：這一頁從上往下讀（抬頭、曲名、題署、曲繪），
+        // 讀到底的時候眼睛已經往右頁的分數去了。而「剛剛打的是哪一階」是看結算
+        // 時第二個想知道的事（第一個是分數），它該在視線的起點，不是終點。
         //
-        // 分開它們的是**字級和留白**：名字小而字距寬（標籤的語氣），等級大一號
-        // （它是量值）。兩種角色不同的字放在一起，中間留夠空，眼睛自己會分段。
+        // 和曲目卡上那一條是**同一個元件**（<see cref="SongLevelRibbon"/>）：選曲時
+        // 看到的那條書籤，打完之後還在同一個位置、同一個顏色、寫同一個字。兩邊各畫
+        // 一份的話，遲早會有一邊的配色或字級沒跟上。
         //
-        // 中間那一版把等級放進一塊難度色的實心牌子裡。那確實分得開，但整頁只有
-        // 紙、墨、金三種顏色，一塊飽和色塊落在底部就成了全頁最吵的東西，而它說
-        // 的只是一個等級。**分得開和該多大聲是兩件事**，前一版把後面那件事也一
-        // 起答了。
-        //
-        // 「Lv.」拿掉了：旁邊就寫著難度名，這個位置的數字不會是別的東西。
-        difficultyRow = RectObject("Difficulty", page).GetComponent<RectTransform>();
-        SetRect(difficultyRow, new Vector2(0.5f, 0f), new Vector2(580f, 46f), new Vector2(0f, 50f));
-
-        // 這一行用銅版書寫體，像是演奏者在扉頁上自己註記的一句話。
-        //
-        // 字級比正文大一階半（25 / 36 而不是 21 / 30）：書寫體的字母本體比正體
-        // 矮很多（x 高度小、上下伸得長），同一個點數排出來會小一號；而且它的細
-        // 筆真的很細，字級不夠的話那幾筆在紙上只有一個畫素，會斷掉。
-        //
-        // 字距歸零：這套字的字母帶著入筆和收筆，字距一拉開，筆畫就連不起來了。
-        // 也不用粗體：它沒有粗的字重，`FontStyles.Bold` 只會把筆畫抹粗一圈，
-        // 而書寫體最不該被抹的就是那些細筆。
-        difficultyText = AddText("DifficultyName", difficultyRow, "Normal", 25f, Gold,
-            FontStyles.Normal);
-        difficultyText.alignment = TextAlignmentOptions.MidlineRight;
-        difficultyText.characterSpacing = 0f;
-
-        difficultyLevelText = AddText("Level", difficultyRow, "0", 36f, Gold, FontStyles.Normal);
-        difficultyLevelText.alignment = TextAlignmentOptions.MidlineLeft;
-
-        TMP_FontAsset script = ClassicalBookUITheme.GetScriptFont();
-        if (script != null)
-        {
-            difficultyText.font = script;
-            difficultyLevelText.font = script;
-        }
-        LayoutDifficulty();
+        // 它印的是**剛剛打完的那一份**，不是慣用的那一階（Show(string, int) 而不是
+        // Show(option)）—— 這一頁在講一局已經發生的事。
+        levelRibbon = SongLevelRibbon.Attach(page);
         AddRule(page, new Vector2(0f, 79f), 575f);
     }
 
@@ -961,13 +938,14 @@ public class ResultsScreen : MonoBehaviour
         assessmentRoot = RectObject("Assessment", page).GetComponent<RectTransform>();
         SetRect(assessmentRoot, new Vector2(0.5f, 1f), new Vector2(600f, 340f), new Vector2(0f, -212f));
 
-        // 標題。沒有它的話這一區就是四條沒頭沒尾的橫槓 —— 讀者得自己猜這四個
-        // 數字是誰打的分數。有了抬頭，下面四列才是「評語」而不是四個統計。
-        TextMeshProUGUI heading = AddText("AssessmentTitle", assessmentRoot,
-            Localize.T("評審講評", "评审讲评", "EXAMINER'S REPORT"), 22f, Gold, FontStyles.Bold);
-        heading.alignment = TextAlignmentOptions.Center;
-        SetRect(heading.rectTransform, new Vector2(0.5f, 1f), new Vector2(560f, 36f),
-            new Vector2(0f, -20f));
+        // 抬頭的字拿掉了，只留開頭那條線。
+        //
+        // 「評審講評」是在對已經看懂的人說明這四個數字是什麼 —— 而演奏會模式的
+        // 結算只有這一塊面板，四個項目名（完整度／旋律／失誤錯音／情感與表情）
+        // 自己就把話說完了，抬頭說的是第二遍。頁首那行「NOSTALGIA · 演奏會評鑑」
+        // 同理，一起收掉（見 <see cref="ApplyRecitalLayout"/>）。
+        //
+        // 線留著：它是這一區的起點。沒有它的話，雷達和清單就直接浮在紙的上緣。
         // 兩端淡出，不是切齊的一段色塊。
         //
         // 這一頁其他的線都有收尾：頁面的版框是磨過的、分隔線兩端各一顆菱形。
@@ -978,8 +956,9 @@ public class ResultsScreen : MonoBehaviour
         Image headingRule = AddImage("AssessmentTitleRule", assessmentRoot,
             new Color(Gold.r, Gold.g, Gold.b, 0.72f));
         headingRule.sprite = SettingsUiKit.RuleSprite(true);
+        // 抬頭的字收掉之後線往上提到它原本的位置：線是開頭，開頭不該往下縮一截。
         SetRect(headingRule.rectTransform, new Vector2(0.5f, 1f), new Vector2(330f, 3f),
-            new Vector2(0f, -45f));
+            new Vector2(0f, -26f));
         // 每個框的高度都給到字級的 1.6 倍以上，見 AddText 裡關於 Truncate 的說明。
 
         string[] names =
@@ -1124,14 +1103,15 @@ public class ResultsScreen : MonoBehaviour
         if (bottomRule != null) bottomRule.gameObject.SetActive(!recital);
         // 八列的判定表把整頁往下推，返回鍵得再低一點才不會被追上。
         PlaceFootButtons(false);
-        // 兩個版本要一眼分得出來，不能只差在東西擺哪裡。同一本書、同一種紙，
-        // 但這一場是評鑑不是練習 —— 抬頭先把話講明白。
-        if (recordKickerText != null)
-            recordKickerText.text = recital
-                ? Localize.T("NOSTALGIA  ·  演奏會評鑑", "NOSTALGIA  ·  演奏会评鉴",
-                    "NOSTALGIA  ·  RECITAL ASSESSMENT")
-                : Localize.T("NOSTALGIA  ·  演奏紀錄", "NOSTALGIA  ·  演奏记录",
-                    "NOSTALGIA  ·  PERFORMANCE RECORD");
+        // 演奏會模式不印頁首那行抬頭。
+        //
+        // 它本來是用來分辨兩個版本的（「這一場是評鑑不是練習」），但要分辨的那件事
+        // 現在右頁一整塊評審面板在說，左上角的書籤也在說。一行字只為了幫版面自我介紹
+        // 而佔著整頁最上面的位置，那是讀者不需要的一句。
+        //
+        // 收的是**整個物件**不是字串：留一行空字串的話，底下的曲名不會往上補，
+        // 上緣就空著一條 34 單位的帶子。
+        if (recordKickerText != null) recordKickerText.gameObject.SetActive(!recital);
         // 勳章和達成率讓位：評級就是演奏會模式的等第，兩個放在一起只會打架。
         if (rankMedallion != null) rankMedallion.gameObject.SetActive(!recital);
         if (achievementText != null)
@@ -1505,30 +1485,16 @@ public class ResultsScreen : MonoBehaviour
                 ? song.author
                 : Localize.T("未知作者", "未知作者", "UNKNOWN ARTIST");
         }
-        if (difficultyText != null)
-        {
-            // **不要全大寫。** 書寫體的大寫是帶卷飾的花體字，一整個詞全用大寫
-            // 會糊成一團；而且這一行現在是「寫上去的一句註記」，註記不會用全大寫。
-            string difficulty = TitleCase(song != null ? song.difficultyName : null);
-            int level = song != null ? song.difficultyLevel : 0;
-            difficultyText.text = difficulty;
-            if (difficultyLevelText != null)
-                difficultyLevelText.text = level > 0 ? level.ToString() : "—";
-            // 難度在選歌畫面就有自己的顏色，結算沿用同一份配色 —— 玩家是照顏色
-            // 認難度的，到了這一頁全變成金色就等於把那個資訊丟掉。
-            string name = song != null ? song.difficultyName : null;
-            Color tone = ClassicalBookUITheme.GetDifficultyColour(name, level);
-            difficultyText.color = tone;
-            if (difficultyLevelText != null) difficultyLevelText.color = tone;
-        }
+        // 書籤印譜面自己寫的難度名，不正規化：玩家在樂譜書上看到的是哪一個字，
+        // 這裡就該是哪一個字（MASTER、LUNATIC 這種也照印）。
+        if (levelRibbon != null)
+            levelRibbon.Show(song != null ? song.difficultyName : null,
+                song != null ? song.difficultyLevel : 0);
         ClassicalBookUITheme.ApplyContentFont(songTitleText);
         ClassicalBookUITheme.ApplyContentFont(authorText);
-        // 難度那兩個不走 ApplyContentFont：它會照字串內容換回正文的字型，把書寫體
-        // 覆蓋掉。非拉丁的難度名由書寫體自己的 fallback 接。
         // 量寬度要等字型決定之後。中文的作者名和拉丁的不是同一份字型，
         // 先量再換的話，斷口會是上一份字型的寬度。
         FitAuthorRule();
-        LayoutDifficulty();
 
         Sprite sprite = song != null ? song.coverSprite : null;
         Texture texture = null;
@@ -1927,39 +1893,6 @@ public class ResultsScreen : MonoBehaviour
         float half = (full - gap) * 0.5f;
         if (authorRuleLeft != null) authorRuleLeft.sizeDelta = new Vector2(half, 2f);
         if (authorRuleRight != null) authorRuleRight.sizeDelta = new Vector2(half, 2f);
-    }
-
-    /// <summary>
-    /// 名字和等級牌並排置中。
-    /// </summary>
-    /// <remarks>
-    /// 兩塊的寬度都是算出來的（名字看字、牌子看位數），所以 NORMAL 和 EXTREME、
-    /// Lv.9 和 Lv.15 都會是整組置中，而不是「左邊那塊固定寬、右邊跟著飄」。
-    /// 這正是那個點做不到的事：它只能把自己擺在兩段字中間，管不了整組在哪裡。
-    /// </remarks>
-    /// <summary>首字大寫，其餘小寫。資料裡寫 REAL 或 real 都會成為 Real。</summary>
-    private static string TitleCase(string value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return "Normal";
-        value = value.Trim();
-        return char.ToUpperInvariant(value[0]) + (value.Length > 1
-            ? value.Substring(1).ToLowerInvariant() : string.Empty);
-    }
-
-    private void LayoutDifficulty()
-    {
-        if (difficultyRow == null || difficultyText == null || difficultyLevelText == null) return;
-        float nameWidth = difficultyText.GetPreferredValues(difficultyText.text).x + 4f;
-        float levelWidth = difficultyLevelText.GetPreferredValues(difficultyLevelText.text).x + 4f;
-        // 留白要夠大才讀得出是兩段。小於字級的一半就會開始黏在一起，而這一行的
-        // 主角（等級）是 30 級，所以 20 是下限不是品味。
-        const float gap = 22f;
-        float left = -(nameWidth + gap + levelWidth) * 0.5f;
-
-        SetRect(difficultyText.rectTransform, new Vector2(0.5f, 0.5f), new Vector2(nameWidth, 40f),
-            new Vector2(left + nameWidth * 0.5f, 0f));
-        SetRect(difficultyLevelText.rectTransform, new Vector2(0.5f, 0.5f),
-            new Vector2(levelWidth, 42f), new Vector2(left + nameWidth + gap + levelWidth * 0.5f, 0f));
     }
 
     private static RectTransform AddRule(Transform parent, Vector2 position, float width)

@@ -4229,6 +4229,10 @@ public class SongSelectionManager : MonoBehaviour
         // 一張的話，左右兩張就永遠是空的。
         SongDifficultyStrip strip = SongDifficultyStrip.Attach(slot.root);
         if (strip != null) strip.Show(option);
+        // 上緣那條緞帶（等級）走同一個入口，理由一樣：卡片交接時三張必須長得一樣，
+        // 只掛中央那張的話，每次捲動都會看到它憑空出現又消失。
+        SongLevelRibbon ribbon = SongLevelRibbon.Attach(slot.root);
+        if (ribbon != null) ribbon.Show(option);
 
         if (!hasOption)
         {
