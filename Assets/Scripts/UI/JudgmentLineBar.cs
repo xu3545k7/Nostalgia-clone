@@ -94,6 +94,7 @@ public class JudgmentLineBar : MonoBehaviour
     // Notes read judgmentZ from this line when they spawn, so they converge onto the anchored line too.
     void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("lineBar");
         PlaceNow();
     }
 

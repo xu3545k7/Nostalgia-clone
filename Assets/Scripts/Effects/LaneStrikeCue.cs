@@ -163,6 +163,7 @@ namespace Effects
 
         private void LateUpdate()
         {
+            using var _hp = HitchProbe.Measure("laneCue");
             float now = Time.unscaledTime;
             for (int i = cues.Count - 1; i >= 0; i--)
                 if (cues[i].Until <= now) cues.RemoveAt(i);

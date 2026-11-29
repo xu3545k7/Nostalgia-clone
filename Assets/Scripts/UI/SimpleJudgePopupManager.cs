@@ -367,8 +367,13 @@ public class SimpleJudgePopupManager : MonoBehaviour
         }
 
         bool fast = signedOffsetMs < 0f;
-        word.text = fast ? "FAST" : "SLOW";
-        word.color = fast ? FastColour : SlowColour;
+        // 同一個字就不要再指派一次。TMP 的 text 和 color 只要被寫到就把網格標成髒的，
+        // 下一次繪製前整段重建 —— 一個 FAST 接一個 FAST 本來會白做兩次重建，而連續
+        // 的 GOOD 幾乎都是同一個方向。
+        string wanted = fast ? "FAST" : "SLOW";
+        if (!string.Equals(word.text, wanted)) word.text = wanted;
+        Color wantedColour = fast ? FastColour : SlowColour;
+        if (word.color != wantedColour) word.color = wantedColour;
 
         float judgeHeight = sprite != null ? sprite.bounds.size.y : 1.4f;
         float unit = TimingUnitHeight(word);
@@ -377,7 +382,7 @@ public class SimpleJudgePopupManager : MonoBehaviour
         // billboard 之後 local -z 就是朝向相機那一側，挪一點點避免和判定字共面。
         word.transform.localPosition =
             new Vector3(0f, -judgeHeight * (0.5f + TimingWordGapShare), -0.01f);
-        word.alpha = 1f;
+        if (word.alpha != 1f) word.alpha = 1f;
         if (!word.gameObject.activeSelf) word.gameObject.SetActive(true);
     }
 

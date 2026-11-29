@@ -195,6 +195,7 @@ public class GameBackgroundManager : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("bgManager");
         UpdateDspProgress();
         UpdateSongTitleMarquee();
         UpdateSongAuthorMarquee();
@@ -1147,6 +1148,7 @@ public class GameBackgroundManager : MonoBehaviour
 
     private void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("bgManagerLate");
         if (!lockSongImageRectDuringPlay || !_songRectCached || _songRectTransform == null) return;
         if (!SongRectMatchesCache(_songRectTransform, out var diffSummary))
         {

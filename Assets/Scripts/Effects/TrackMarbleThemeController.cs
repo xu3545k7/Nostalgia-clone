@@ -56,6 +56,7 @@ public sealed class TrackMarbleThemeController : MonoBehaviour
 
     private void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("marbleTheme");
         if (Application.isPlaying && enableTrackThickness && thicknessRenderer == null)
             EnsureTrackThickness();
         if (!Application.isPlaying || !syncScrollWithNotes || trackRenderer == null) return;

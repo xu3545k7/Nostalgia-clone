@@ -89,6 +89,7 @@ public sealed class ClassicalHitAccent : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("accentFx");
         float now = Time.unscaledTime;
         for (int i = 0; i < pool.Count; i++)
         {

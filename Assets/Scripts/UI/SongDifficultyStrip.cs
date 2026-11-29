@@ -425,6 +425,23 @@ public sealed class SongDifficultyStrip : MonoBehaviour
     /// <summary>難度名屬於哪一階。練習室要照同一套規則分，不能自己再猜一次。</summary>
     public static Tier TierOf(string difficultyName) => Classify(difficultyName);
 
+    /// <summary>
+    /// 玩家真的挑過難度了沒有。
+    /// </summary>
+    /// <remarks>
+    /// 沒挑過的時候 <see cref="PreferredChart"/> 回的是**這首最高的那一階**（為了讓
+    /// 卡片指著招牌譜），那個答案不能當成「要開始玩的那一份」。樂譜書要分得出這
+    /// 兩種情況：有偏好就停在偏好那一階，沒有就停在最簡單的那一張。
+    /// </remarks>
+    public static bool HasPreference
+    {
+        get
+        {
+            LoadPreference();
+            return hasPreference;
+        }
+    }
+
     /// <summary>那一階的顏色。唯一一份配色仍然在 DifficultyVisualPalette。</summary>
     public static Color ColourOf(Tier tier) => TierColour(tier);
 

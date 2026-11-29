@@ -234,7 +234,15 @@ public sealed class MidiSweepCalibrationOverlay : MonoBehaviour
     {
         Canvas canvas = gameObject.AddComponent<Canvas>();
         canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-        canvas.sortingOrder = 26100;
+        // 設定頁自己是一張 overrideSorting 的畫布，排在 30000（見
+        // SimpleCarouselSettings）—— 而刷鍵校正**就是從設定頁叫出來的**。原本的
+        // 26100 排在它底下，於是整個校正畫面連那層 0.9 的黑幕一起被設定頁蓋住：
+        // 刷鍵有反應、琴鍵圖在動，可是玩家一個字都看不到，只覺得設定頁壞了。
+        //
+        // 31500 是琴鍵說明條，校正開著的時候它會自己收起來（SelectionKeyControl
+        // 整支讓開），所以壓在它上面不會遮到任何還有用的東西；32500 的布幕是場景
+        // 轉場，那個要留在最上面。
+        canvas.sortingOrder = 31800;
         CanvasScaler scaler = gameObject.AddComponent<CanvasScaler>();
         scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
         scaler.referenceResolution = new Vector2(1920f, 1080f);

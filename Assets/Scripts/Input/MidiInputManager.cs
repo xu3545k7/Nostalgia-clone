@@ -138,6 +138,7 @@ public class MIDIInputManager : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("midiIn");
         InputModeType inputMode = SettingsManager.Instance != null
             ? SettingsManager.Instance.InputMode
             : InputModeType.Keyboard;

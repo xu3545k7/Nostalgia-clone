@@ -1334,6 +1334,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
     // --- Example of accessing data ---
     void Update()
     {
+        using var _hp = HitchProbe.Measure("gameManager");
         MirrorMidiKeysToKeyboard();
 
         // Optional auto-stop when chart time reaches end

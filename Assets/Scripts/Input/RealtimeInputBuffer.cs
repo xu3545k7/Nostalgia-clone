@@ -193,6 +193,7 @@ public class RealtimeInputBuffer : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("rtInput");
         ProcessPending(GetRealtimeSinceStartup());
     }
 

@@ -9,12 +9,12 @@ namespace Judgment
     {
         private static readonly JudgmentProtection impl = new JudgmentProtection();
 
-        public static bool ResolveHeadJudgment(NoteController note, JudgmentPayload payload, float currentSongPos, bool allowProtection, IEnumerable<NoteController> candidates, int goodMs, Action<JudgmentPayload> applyCallback)
+        public static bool ResolveHeadJudgment(NoteController note, JudgmentPayload payload, float currentSongPos, bool allowProtection, List<NoteController> candidates, int goodMs, Action<JudgmentPayload> applyCallback)
         {
             return impl.ResolveHeadJudgment(note, payload, currentSongPos, allowProtection, candidates, goodMs, applyCallback);
         }
 
-        public static bool ResolveTailJudgment(NoteController note, JudgmentPayload payload, float currentSongPos, bool allowProtection, IEnumerable<NoteController> candidates, int goodMs, Action<JudgmentPayload> applyCallback)
+        public static bool ResolveTailJudgment(NoteController note, JudgmentPayload payload, float currentSongPos, bool allowProtection, List<NoteController> candidates, int goodMs, Action<JudgmentPayload> applyCallback)
         {
             return impl.ResolveTailJudgment(note, payload, currentSongPos, allowProtection, candidates, goodMs, applyCallback);
         }

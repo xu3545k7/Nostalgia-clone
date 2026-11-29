@@ -207,6 +207,7 @@ namespace Effects
 
         private void Update()
         {
+            using var _hp = HitchProbe.Measure("crystalFx");
             float dt = Time.deltaTime;
             for (int i = 0; i < pool.Count; i++)
             {

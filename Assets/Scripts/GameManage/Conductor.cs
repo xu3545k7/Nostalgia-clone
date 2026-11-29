@@ -208,6 +208,7 @@ public class Conductor : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("conductor");
         // Cache dspTime and settings offset once per frame for all consumers
         _cachedDspTime = AudioSettings.dspTime;
         _dspTimeCachedFrame = Time.frameCount;

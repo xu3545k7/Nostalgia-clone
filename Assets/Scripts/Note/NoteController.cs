@@ -321,6 +321,9 @@ public class NoteController : MonoBehaviour
     private bool isStaccatoCached = false;
     private bool isSlideCached = false;
     private bool isTrillCached = false;
+    // 「像長條」有兩套規則、答案不一樣，所以兩個都存。見兩邊的 IsHoldLikeData。
+    private bool isHoldLikeCached = false;
+    private bool isProtectionHoldLikeCached = false;
     private MeshRenderer velocityHaloRenderer;
     private Mesh velocityHaloMesh;
     private GameObject staccatoIndicatorInstance;
@@ -353,6 +356,22 @@ public class NoteController : MonoBehaviour
     public bool IsStaccato => isStaccatoCached;
     public bool IsSlide => isSlideCached;
     public bool IsTrill => isTrillCached;
+
+    /// <summary>
+    /// 判定裡的「像長條」，<see cref="HoldJudgment.IsHoldLikeNote"/> 讀的就是這個。
+    /// </summary>
+    /// <remarks>
+    /// 還沒 Initialize 的時候現算：池子裡的音符身上掛的是上一顆的資料，快取不能信。
+    /// 那種音符的 IsActive 是 false，判定不會看它，所以這條路實際上不會被走到。
+    /// </remarks>
+    public bool IsHoldLike => isInitialized
+        ? isHoldLikeCached
+        : HoldJudgment.IsHoldLikeData(noteData, isStaccatoCached);
+
+    /// <summary>保護計算用的那一套「像長條」（含顫音）。</summary>
+    public bool IsProtectionHoldLike => isInitialized
+        ? isProtectionHoldLikeCached
+        : JudgmentProtection.IsHoldLikeData(noteData);
     public void PlayJudgmentLineFanParticles(bool sustainedHold, int inputLane = -1)
     {
         using var _probe = HitchProbe.Measure("fanParticles");
@@ -957,6 +976,20 @@ public class NoteController : MonoBehaviour
         }
     }
 
+    /// <summary>
+    /// 把「像長條」算好存起來。
+    /// </summary>
+    /// <remarks>
+    /// 判定一格下來要問這個幾百次（GetNearbyNotes 重建、長條接觸掃描、每一次按鍵的
+    /// 保護計算各掃一遍視窗內的音符），而答案從音符出生到結束都不會變。原本每次都要
+    /// 做三四次 OrdinalIgnoreCase 字串比較加一次 int.TryParse。
+    /// </remarks>
+    private void CacheHoldLikeFlags()
+    {
+        isHoldLikeCached = HoldJudgment.IsHoldLikeData(noteData, isStaccatoCached);
+        isProtectionHoldLikeCached = JudgmentProtection.IsHoldLikeData(noteData);
+    }
+
     private static bool IsGestureType(NoteData data, string typeName, int numericType)
     {
         if (data == null) return false;
@@ -1042,6 +1075,20 @@ public class NoteController : MonoBehaviour
             ? (Renderer)runtimeSpriteRenderer
             : (noteRenderer != null && noteRenderer.enabled && noteRenderer.gameObject.activeInHierarchy
                 ? noteRenderer : null);
+
+    /// <summary>
+    /// 特效拿來對齊排序層的那個 Renderer：RuntimeSprite 子物件，沒有的話是自己身上那個。
+    /// </summary>
+    /// <remarks>
+    /// 和 <see cref="HeadRenderer"/> 不同，**不看 enabled**：排序層要的是「這顆音符畫在
+    /// 哪一層」，而斷奏之類的音符在判定那一刻框已經關掉了。
+    ///
+    /// 存在的理由是成本：呼叫端原本是 <c>transform.Find("RuntimeSprite")</c> 加兩次
+    /// <c>GetComponent</c>，而那是每打中一顆音符就做一次（魔法陣碎開和長條起手各一次）。
+    /// 這兩個欄位在 Initialize 就抓好了。
+    /// </remarks>
+    public Renderer SortingSourceRenderer =>
+        runtimeSpriteRenderer != null ? (Renderer)runtimeSpriteRenderer : noteRenderer;
 
     /// <summary>音符頭（含力度光暈，如果有畫）現在畫在世界座標的哪裡。</summary>
     /// <param name="withHalo">true 的話把力度光暈也算進去。</param>
@@ -2495,6 +2542,7 @@ public class NoteController : MonoBehaviour
             try { isSoftCached = IsSoftNote(noteData); }
             catch { isSoftCached = false; }
         }
+        CacheHoldLikeFlags();
             if (this.noteData == null)
             {
                 // Debug.LogError("NoteController.Initialize called with null noteData. Releasing note to avoid errors.");
@@ -2555,6 +2603,7 @@ public class NoteController : MonoBehaviour
             try { isSoftCached = IsSoftNote(noteData); }
             catch { isSoftCached = false; }
         }
+        CacheHoldLikeFlags();
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
         //try {
         //    var nd = this.noteData;
@@ -3415,6 +3464,7 @@ public class NoteController : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("notes");
     if (!isInitialized) return;
 
     // Camera/layout settings can reposition the judgment line after pooled notes have
@@ -3865,6 +3915,7 @@ public class NoteController : MonoBehaviour
 
     private void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("notesLate");
         // 紋章的寬度跟著音符浮動。
         //
         // **一定要在這裡重算。** RefreshStaccatoIndicator 只在 Initialize 跑一次，

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -376,6 +376,368 @@ public static class ExternalSongLibrary
                 warnings.Add(Localize.SF("{0}：register.json 無法讀取（{1}）。", entry.folderName, ex.Message));
             }
         }
+        LoadLinkedLibraries(result, warnings);
+        return result;
+    }
+
+    // ── 連結的外部曲庫 ──────────────────────────────────────────────────────
+    //
+    // 「連結」不是「匯入」：曲子留在原處，被記下來的只有路徑。這個曲庫動輒好幾 GB，
+    // 為了讓遊戲看得到而複製一份進 UserSongs，代價是磁碟翻倍，而且從此有兩份會各自
+    // 長歪 —— 改了其中一份的 register.json，另一份完全不知道。
+    //
+    // 一個連結指向的是**一個和 UserSongs 同形狀的資料夾**：底下一層一個曲目資料夾、
+    // 各自有 register.json。那邊的 library.json / songlist.json 在的話就照它分類，
+    // 不在就全部歸 Other。
+    //
+    // 連結清單存在**曲庫自己裡面**（`<曲庫>/links.json`），不是存在玩家的設定裡：
+    // 「這個曲庫還包含那些」是曲庫的性質，整包搬到別台機器時這份關係要跟著走。
+    // 代價是 NosMania 把 library_root 換掉時看到的是另一份清單 —— 那是對的，
+    // 換掉的是另一個曲庫。
+
+    private const string LinksFileName = "links.json";
+
+    /// <summary>連結來的曲目 id 一律是這個開頭。它們只能播放。</summary>
+    public const string LinkedIdPrefix = "linked:";
+
+    [Serializable]
+    private sealed class LinksData
+    {
+        public List<string> libraries = new List<string>();
+    }
+
+    /// <summary>一個連結現在的狀況，給管理畫面印出來。</summary>
+    public struct LinkedLibrary
+    {
+        public string path;
+        /// <summary>資料夾還在不在。外接硬碟拔掉就是這一種。</summary>
+        public bool exists;
+        /// <summary>底下有幾個帶 register.json 的曲目資料夾。</summary>
+        public int songCount;
+    }
+
+    /// <summary>這首是不是連結來的 —— 連結來的不能修改也不能刪除。</summary>
+    public static bool IsLinkedId(string id)
+    {
+        return !string.IsNullOrEmpty(id) &&
+               id.StartsWith(LinkedIdPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>目前連結了哪些曲庫（絕對路徑，順序就是檔案裡的順序）。</summary>
+    public static List<string> GetLinkedLibraries()
+    {
+        var result = new List<string>();
+        try
+        {
+            string path = Path.Combine(RootPath, LinksFileName);
+            if (!File.Exists(path)) return result;
+            LinksData data = JsonConvert.DeserializeObject<LinksData>(File.ReadAllText(path));
+            if (data?.libraries == null) return result;
+            foreach (string entry in data.libraries)
+            {
+                if (string.IsNullOrWhiteSpace(entry)) continue;
+                string full;
+                try { full = Path.GetFullPath(entry.Trim()); }
+                catch { continue; }
+                if (!result.Any(item => string.Equals(item, full, StringComparison.OrdinalIgnoreCase)))
+                    result.Add(full);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("[ExternalSongLibrary] Could not read linked libraries: " + ex.Message);
+        }
+        return result;
+    }
+
+    /// <summary>每一個連結的狀況。找不到的也留著 —— 外接硬碟插回來就會自己好。</summary>
+    public static List<LinkedLibrary> GetLinkedLibraryStatus()
+    {
+        var result = new List<LinkedLibrary>();
+        foreach (string path in GetLinkedLibraries())
+        {
+            bool exists = Directory.Exists(path);
+            result.Add(new LinkedLibrary
+            {
+                path = path,
+                exists = exists,
+                songCount = exists ? CountSongFolders(path) : 0
+            });
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 連結一個外部曲庫。
+    /// </summary>
+    /// <remarks>
+    /// 擋掉的每一種都是「連結得成功，但之後會出事」的情況：和本機曲庫重疊會讓同一首
+    /// 載兩次（而且其中一份還是可編輯的），兩個連結互相包含也一樣；選到的是一首曲子
+    /// 自己的資料夾則是最常見的誤選，所以講清楚該往上一層選。
+    /// </remarks>
+    public static bool LinkLibrary(string path, out string message)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            message = Localize.S("請先選擇要連結的曲庫資料夾。");
+            return false;
+        }
+
+        string full;
+        try
+        {
+            full = Path.GetFullPath(path.Trim().Trim('"'));
+        }
+        catch (Exception ex)
+        {
+            message = Localize.S("這個路徑看不懂：") + ex.Message;
+            return false;
+        }
+
+        // 選到檔案（例如那個曲庫的 library.json）就取它所在的資料夾。
+        if (!Directory.Exists(full) && File.Exists(full))
+            full = Path.GetDirectoryName(full) ?? full;
+        if (!Directory.Exists(full))
+        {
+            message = Localize.SF("找不到這個資料夾：{0}", full);
+            return false;
+        }
+
+        string own = Path.GetFullPath(RootPath);
+        if (SameOrInside(full, own) || SameOrInside(own, full))
+        {
+            message = Localize.S("這個資料夾就是本機曲庫（或包含它），不需要連結。");
+            return false;
+        }
+        if (File.Exists(Path.Combine(full, "register.json")))
+        {
+            message = Localize.S("這是一首曲子自己的資料夾。連結的是整個曲庫，請選它上面那一層。");
+            return false;
+        }
+
+        int songs = CountSongFolders(full);
+        if (songs == 0)
+        {
+            string deeper = FindDeeperSongFolder(full);
+            message = deeper != null
+                ? Localize.SF("這個資料夾底下沒有曲目，曲目在再下一層（例如「{0}」）。請直接選那一層。", deeper)
+                : Localize.S("這個資料夾底下找不到任何帶 register.json 的曲目資料夾。");
+            return false;
+        }
+
+        List<string> links = GetLinkedLibraries();
+        foreach (string existing in links)
+        {
+            if (string.Equals(existing, full, StringComparison.OrdinalIgnoreCase))
+            {
+                message = Localize.S("這個曲庫已經連結過了。");
+                return false;
+            }
+            if (SameOrInside(full, existing) || SameOrInside(existing, full))
+            {
+                message = Localize.SF("和已經連結的「{0}」重疊，同一首會被載兩次。", existing);
+                return false;
+            }
+        }
+
+        links.Add(full);
+        if (!WriteLinkedLibraries(links, out message)) return false;
+        message = Localize.SF("已連結「{0}」，找到 {1} 首曲目。", full, songs);
+        return true;
+    }
+
+    /// <summary>解除一個連結。原本那個資料夾一個字都不會動。</summary>
+    public static bool UnlinkLibrary(string path, out string message)
+    {
+        List<string> links = GetLinkedLibraries();
+        int removed = links.RemoveAll(item =>
+            string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+        if (removed == 0)
+        {
+            message = Localize.S("這個曲庫不在連結清單裡。");
+            return false;
+        }
+        if (!WriteLinkedLibraries(links, out message)) return false;
+        message = Localize.SF("已解除連結「{0}」。那個資料夾裡的檔案沒有被動過。", path);
+        return true;
+    }
+
+    private static bool WriteLinkedLibraries(List<string> paths, out string message)
+    {
+        try
+        {
+            EnsureCreated();
+            string target = Path.Combine(RootPath, LinksFileName);
+            string json = JsonConvert.SerializeObject(
+                new LinksData { libraries = paths ?? new List<string>() }, Formatting.Indented);
+            string temporary = target + ".tmp";
+            File.WriteAllText(temporary, json);
+            if (File.Exists(target)) File.Replace(temporary, target, null);
+            else File.Move(temporary, target);
+            message = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = Localize.S("連結清單寫不進去：") + ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>底下一層有幾個帶 register.json 的資料夾。</summary>
+    private static int CountSongFolders(string root)
+    {
+        try
+        {
+            int count = 0;
+            foreach (string directory in Directory.GetDirectories(root))
+                if (File.Exists(Path.Combine(directory, "register.json"))) count++;
+            return count;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>再往下一層找曲目，用來告訴玩家「你選高了一層」。</summary>
+    private static string FindDeeperSongFolder(string root)
+    {
+        try
+        {
+            foreach (string directory in Directory.GetDirectories(root))
+                if (CountSongFolders(directory) > 0) return new DirectoryInfo(directory).Name;
+        }
+        catch { }
+        return null;
+    }
+
+    private static bool SameOrInside(string path, string parent)
+    {
+        try
+        {
+            char separator = Path.DirectorySeparatorChar;
+            string child = Path.GetFullPath(path).TrimEnd(separator);
+            string outer = Path.GetFullPath(parent).TrimEnd(separator);
+            if (string.Equals(child, outer, StringComparison.OrdinalIgnoreCase)) return true;
+            return child.StartsWith(outer + separator, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 把每一個連結來的曲庫也載進來。
+    /// </summary>
+    /// <remarks>
+    /// **資料夾同名就只收第一份，本機永遠贏。** 曲目的 id 是從資料夾名字長出來的，
+    /// 而 id 是「重整之後要停在哪一首」唯一的憑據（<c>SongMetadata.externalId</c>）。
+    /// 兩個曲庫放了同名的資料夾時 id 會撞在一起，於是重整後跳到的可能是另一首。
+    /// 本機那一份贏，因為它是玩家自己匯進來、而且改得動的。
+    /// </remarks>
+    private static void LoadLinkedLibraries(List<LoadedSong> result, List<string> warnings)
+    {
+        List<string> links = GetLinkedLibraries();
+        if (links.Count == 0) return;
+
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (LoadedSong song in result)
+            if (!string.IsNullOrEmpty(song?.entry?.folderName)) taken.Add(song.entry.folderName);
+
+        foreach (string root in links)
+        {
+            if (!Directory.Exists(root))
+            {
+                warnings.Add(Localize.SF("連結的曲庫找不到：{0}", root));
+                continue;
+            }
+
+            string[] folders;
+            try
+            {
+                folders = Directory.GetDirectories(root);
+                Array.Sort(folders, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception ex)
+            {
+                warnings.Add(Localize.SF("連結的曲庫讀不到（{0}）：{1}", root, ex.Message));
+                continue;
+            }
+
+            Dictionary<string, List<string>> categories = ReadLinkedCategories(root);
+            foreach (string folder in folders)
+            {
+                string register = Path.Combine(folder, "register.json");
+                if (!File.Exists(register)) continue;
+                string folderName = new DirectoryInfo(folder).Name;
+                if (!taken.Add(folderName))
+                {
+                    warnings.Add(Localize.SF("{0}：已經有同名的曲目資料夾，連結的這一份跳過。",
+                        folderName));
+                    continue;
+                }
+
+                try
+                {
+                    JObject metadata = JObject.Parse(File.ReadAllText(register));
+                    // 量測表要在改寫路徑**之前**收，和本機那條路一樣。
+                    IndexLoudness(metadata, folder);
+                    RewriteAssetPaths(metadata, folder);
+                    List<string> names =
+                        categories.TryGetValue(folderName, out List<string> mapped) && mapped.Count > 0
+                            ? mapped
+                            : new List<string> { DefaultCategory };
+                    string json = metadata.ToString(Formatting.None);
+                    for (int i = 0; i < names.Count; i++)
+                    {
+                        result.Add(new LoadedSong
+                        {
+                            entry = new Entry
+                            {
+                                id = LinkedIdPrefix + folderName,
+                                folderName = folderName,
+                                category = names[i],
+                                categories = new List<string>(names)
+                            },
+                            registerPath = register,
+                            metadataJson = json
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add(Localize.SF("{0}：register.json 無法讀取（{1}）。",
+                        folderName, ex.Message));
+                }
+            }
+        }
+    }
+
+    /// <summary>連結來的曲庫怎麼分類：先看它的 library.json，再補它的 songlist.json。</summary>
+    private static Dictionary<string, List<string>> ReadLinkedCategories(string root)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string indexPath = Path.Combine(root, IndexFileName);
+            if (File.Exists(indexPath))
+            {
+                IndexData index = JsonConvert.DeserializeObject<IndexData>(
+                    File.ReadAllText(indexPath));
+                if (index?.songs != null)
+                {
+                    foreach (Entry entry in index.songs)
+                    {
+                        if (string.IsNullOrWhiteSpace(entry?.folderName)) continue;
+                        result[entry.folderName] = GetEntryCategories(entry);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("[ExternalSongLibrary] Could not read the linked library index (" +
+                             root + "): " + ex.Message);
+        }
+
+        foreach (KeyValuePair<string, List<string>> pair in ReadPortableCategoryMap(root))
+            if (!result.ContainsKey(pair.Key)) result[pair.Key] = pair.Value;
         return result;
     }
 
@@ -604,6 +966,12 @@ public static class ExternalSongLibrary
 
     public static bool Update(string id, string displayName, string author, string category, out string message)
     {
+        if (IsLinkedId(id))
+        {
+            message = Localize.S("這首是從連結的外部曲庫讀來的。連結只是指向原處，所以不能從這裡"
+                + "修改或刪除 —— 要改請直接改那個曲庫，或先把它匯入本機曲庫。");
+            return false;
+        }
         IndexData index = ReadIndex(null);
         Entry entry = index.songs.Find(item => item != null &&
             string.Equals(item.id, id, StringComparison.OrdinalIgnoreCase));
@@ -828,6 +1196,12 @@ public static class ExternalSongLibrary
 
     public static bool Delete(string id, out string message)
     {
+        if (IsLinkedId(id))
+        {
+            message = Localize.S("這首是從連結的外部曲庫讀來的。連結只是指向原處，所以不能從這裡"
+                + "修改或刪除 —— 要改請直接改那個曲庫，或先把它匯入本機曲庫。");
+            return false;
+        }
         IndexData index = ReadIndex(null);
         int position = index.songs.FindIndex(item => item != null &&
             string.Equals(item.id, id, StringComparison.OrdinalIgnoreCase));
@@ -866,6 +1240,12 @@ public static class ExternalSongLibrary
         entry = null;
         folder = registerPath = null;
         metadata = null;
+        if (IsLinkedId(id))
+        {
+            message = Localize.S("這首是從連結的外部曲庫讀來的。連結只是指向原處，所以不能從這裡"
+                + "修改或刪除 —— 要改請直接改那個曲庫，或先把它匯入本機曲庫。");
+            return false;
+        }
         IndexData index = ReadIndex(null);
         entry = index.songs.Find(item => item != null &&
             string.Equals(item.id, id, StringComparison.OrdinalIgnoreCase));
@@ -1387,13 +1767,19 @@ public static class ExternalSongLibrary
 
     private static Dictionary<string, List<string>> ReadPortableCategoryMap()
     {
+        return ReadPortableCategoryMap(RootPath);
+    }
+
+    /// <summary>某一個曲庫根目錄的 songlist.json。連結來的曲庫也走這一份。</summary>
+    private static Dictionary<string, List<string>> ReadPortableCategoryMap(string root)
+    {
         var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        string path = Path.Combine(RootPath, "songlist.json");
+        string path = Path.Combine(root, "songlist.json");
         if (!File.Exists(path)) return result;
         try
         {
-            JObject root = JObject.Parse(File.ReadAllText(path));
-            JObject categories = root["categories"] as JObject;
+            JObject document = JObject.Parse(File.ReadAllText(path));
+            JObject categories = document["categories"] as JObject;
             if (categories == null) return result;
             foreach (JProperty categoryProperty in categories.Properties())
             {

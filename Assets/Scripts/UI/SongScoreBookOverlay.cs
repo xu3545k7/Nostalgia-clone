@@ -26,6 +26,22 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
     private RectTransform rightPage;
     private Button backButton;
     private bool leaving;
+    /// <summary>書翻開的動畫要多久。<see cref="OpenAnimation"/> 用的是同一個數字。</summary>
+    private const float OpenSeconds = 0.32f;
+    /// <summary>過場跑完之後再多留的一小段，見 <see cref="inputReadyAt"/>。</summary>
+    private const float InputGraceSeconds = 0.12f;
+    /// <summary>
+    /// 到這個時刻之前，琴鍵一律不算。
+    /// </summary>
+    /// <remarks>
+    /// 按「決定」把書翻開，而翻開只要 0.32 秒 —— 在那之內按下去的鍵，意思已經從
+    /// 「決定」變成「開始」了，於是**同一個手勢直接把最簡單的那一份開下去**。彈琴
+    /// 的人本來就會連著按（和弦、重按、以為沒反應再按一次），所以這不是偶發。
+    ///
+    /// 擋到動畫跑完再加一小段：0.44 秒比任何連按都長，又短於會讓人覺得「卡住」的
+    /// 長度。滑鼠不受影響，因為滑鼠要先把指標移到紙條上。
+    /// </remarks>
+    private float inputReadyAt;
     /// <summary>每按一次 ± 動幾拍。夠細可以對到練習器的刻度，又不必按二十下。</summary>
     private const float BpmStep = 2f;
 
@@ -137,6 +153,8 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         BuildTitlePage(song);
         BuildContents(song);
         BuildBackButton();
+        FocusDefault();
+        inputReadyAt = Time.unscaledTime + OpenSeconds + InputGraceSeconds;
         StartCoroutine(OpenAnimation());
     }
 
@@ -855,7 +873,8 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
 
     /// <summary>書翻開了、而且還沒開始退場。</summary>
     public static bool KeyboardReady =>
-        instance != null && !instance.leaving && instance.difficultyEntries.Count > 0;
+        instance != null && !instance.leaving && instance.difficultyEntries.Count > 0 &&
+        Time.unscaledTime >= instance.inputReadyAt;
 
     /// <summary>游標往上／下一張紙條。</summary>
     public static void StepFocus(int direction)
@@ -898,14 +917,25 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         UiSfx.Move();
     }
 
-    private void SetFocus(int index)
+    private void SetFocus(int index) => SetFocus(index, true);
+
+    /// <param name="expand">
+    /// 要不要同時拉開那一張的技術抽屜。
+    /// </param>
+    /// <remarks>
+    /// 平常是要的：游標落在哪就拉開哪一張，和滑鼠移過去是**同一件事**，不是第二種
+    /// 狀態 —— 兩種輸入看到的書必須是同一本。
+    ///
+    /// 唯一的例外是書剛翻開的那一下（<see cref="FocusDefault"/>）。抽屜一張就有
+    /// 300 單位高，而右頁只有 660：五份譜的歌一開書就拉開第一、二張的話，後面幾張
+    /// 會被推到書頁外面去。開場只亮金邊，按第一下才拉抽屜。
+    /// </remarks>
+    private void SetFocus(int index, bool expand)
     {
         if (index < 0 || index >= difficultyEntries.Count) return;
         focused = index;
         for (int i = 0; i < difficultyEntries.Count; i++) PaintRim(difficultyEntries[i], i == index);
-        // 游標落在哪，哪一張的技術抽屜就拉開 —— 和滑鼠移過去是**同一件事**，
-        // 不是第二種狀態。兩種輸入看到的書必須是同一本。
-        ExpandAnalysis(difficultyEntries[index]);
+        if (expand) ExpandAnalysis(difficultyEntries[index]);
     }
 
     /// <summary>滑鼠移過去也算把游標放在這裡 —— 兩種輸入看到的是同一本書。</summary>
@@ -916,10 +946,61 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         else ExpandAnalysis(entry);
     }
 
+    /// <summary>
+    /// 書一翻開，游標就停在玩家慣用的那一階。
+    /// </summary>
+    /// <remarks>
+    /// 原本是 -1（沒有游標），按下開始才退回「書上第一張」—— 而紙條是照等級由低
+    /// 往高排的，所以那一張永遠是 NORMAL。平常只打 REAL 的人用琴選歌，等於每一首
+    /// 都被降到最簡單的那一份。
+    ///
+    /// 這一階早就記著了（<see cref="SongDifficultyStrip"/>，選完難度就寫進設定，
+    /// 卡片和房間的燈都照它走），只是這本書沒有去問。這首沒有那一階就取最近的一階
+    /// （同距離時取簡單的那邊，和卡片牌同一條規則）。
+    ///
+    /// 沒挑過難度的新玩家停在最簡單的那一張 —— 但**還是要有游標**：金邊亮在哪，
+    /// 按下去開始的就是哪一張，不能讓人按下去才知道。
+    /// </remarks>
+    private void FocusDefault()
+    {
+        if (difficultyEntries.Count == 0) return;
+        int index = SongDifficultyStrip.HasPreference
+            ? IndexOfChart(SongDifficultyStrip.PreferredChart(group))
+            : -1;
+        SetFocus(index >= 0 ? index : 0, false);
+    }
+
+    /// <summary>那一份譜是書上的第幾張紙條。</summary>
+    /// <remarks>
+    /// 先比物件本身：<see cref="SongDifficultyStrip.PreferredChart"/> 回的就是這首
+    /// 自己的某一份譜。比不到才退回難度階，因為同一階可能有兩份（MASTER 和
+    /// LUNATIC 都落在 REAL），那就取等級高的那一份。
+    /// </remarks>
+    private int IndexOfChart(SongSelectionManager.SongOption chart)
+    {
+        if (chart == null) return -1;
+        for (int i = 0; i < difficultyEntries.Count; i++)
+            if (difficultyEntries[i]?.option == chart) return i;
+
+        SongDifficultyStrip.Tier tier = SongDifficultyStrip.TierOf(chart.difficultyName);
+        int best = -1;
+        int bestLevel = -1;
+        for (int i = 0; i < difficultyEntries.Count; i++)
+        {
+            SongSelectionManager.SongOption option = difficultyEntries[i]?.option;
+            if (option == null) continue;
+            if (SongDifficultyStrip.TierOf(option.difficultyName) != tier) continue;
+            if (option.difficultyLevel <= bestLevel) continue;
+            bestLevel = option.difficultyLevel;
+            best = i;
+        }
+        return best;
+    }
+
     private void ConfirmFocused()
     {
-        // 還沒移過游標就按開始＝照書上第一張（難度最低的那一張）。按下去總得有事
-        // 發生，而「什麼都沒有」是最糟的一種回應。
+        // 游標在 Build 的時候就放好了（FocusDefault）。這一行是最後一道保險：
+        // 清單是空的以外，不該走到這裡。
         if (focused < 0) SetFocus(0);
         if (focused < 0 || focused >= difficultyEntries.Count) return;
         DifficultyEntry entry = difficultyEntries[focused];
@@ -946,10 +1027,10 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         canvasGroup.alpha = 0f;
         book.localScale = new Vector3(0.08f, 0.94f, 1f);
         float elapsed = 0f;
-        while (elapsed < 0.32f)
+        while (elapsed < OpenSeconds)
         {
             elapsed += Time.unscaledDeltaTime;
-            float t = Mathf.Clamp01(elapsed / 0.32f);
+            float t = Mathf.Clamp01(elapsed / OpenSeconds);
             float eased = 1f - Mathf.Pow(1f - t, 3f);
             canvasGroup.alpha = t;
             book.localScale = new Vector3(Mathf.Lerp(0.08f, 1f, eased),

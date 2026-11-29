@@ -178,7 +178,7 @@ namespace Judgment
         }
 
         // --- Compute protection windows (head/tail) based on active notes and goodMs window ---
-        public bool TryComputeHeadProtection(NoteController note, float currentSongPos, IEnumerable<NoteController> candidates, int goodMs, out float protectionEndMs)
+        public bool TryComputeHeadProtection(NoteController note, float currentSongPos, List<NoteController> candidates, int goodMs, out float protectionEndMs)
         {
             protectionEndMs = 0f;
             var nd = note?.NoteData;
@@ -211,7 +211,7 @@ namespace Judgment
             return true;
         }
 
-        public bool TryComputeTailProtection(NoteController note, float currentSongPos, IEnumerable<NoteController> candidates, int goodMs, out float protectionEndMs)
+        public bool TryComputeTailProtection(NoteController note, float currentSongPos, List<NoteController> candidates, int goodMs, out float protectionEndMs)
         {
             protectionEndMs = 0f;
             var nd = note?.NoteData;
@@ -243,18 +243,28 @@ namespace Judgment
             return true;
         }
 
+        /// <summary>
+        /// 保護計算用的「像長條」。**和 <see cref="HoldJudgment.IsHoldLikeNote"/> 不一樣**：
+        /// 這一套把顫音也算進來，而且不看斷奏自己那條規則，所以兩個旗標要分開存。
+        /// </summary>
         private static bool IsHoldLikeNote(NoteController note)
         {
-            if (note == null) return false;
+            return note != null && note.IsProtectionHoldLike;
+        }
+
+        /// <summary>上面那個判斷本體，給 <see cref="NoteController"/> 算一次就好。</summary>
+        public static bool IsHoldLikeData(NoteData nd)
+        {
+            if (nd == null) return false;
             try
             {
-                var nd = note.NoteData; if (nd == null) return false;
                 if (!string.IsNullOrEmpty(nd.type))
                 {
                     if (string.Equals(nd.type, "hold", System.StringComparison.OrdinalIgnoreCase)) return true;
                     if (string.Equals(nd.type, "trill", System.StringComparison.OrdinalIgnoreCase)) return true;
                     if (string.Equals(nd.type, "staccato", System.StringComparison.OrdinalIgnoreCase) || string.Equals(nd.type, "stac", System.StringComparison.OrdinalIgnoreCase)) return true;
-                    if (int.TryParse(nd.type, out int parsedType) && (parsedType == 2 || parsedType == 3)) return true;
+                    if (HoldJudgment.LooksNumeric(nd.type) &&
+                        int.TryParse(nd.type, out int parsedType) && (parsedType == 2 || parsedType == 3)) return true;
                 }
                 if (nd.note_type == 2 || nd.note_type == 3 || nd.note_type == 64) return true;
             }
@@ -349,7 +359,7 @@ namespace Judgment
         }
 
         // Resolve head: returns true if stored as pending, false if applied immediately (applyCallback invoked)
-        public bool ResolveHeadJudgment(NoteController note, JudgmentPayload payload, float currentSongPos, bool allowProtection, IEnumerable<NoteController> candidates, int goodMs, System.Action<JudgmentPayload> applyCallback)
+        public bool ResolveHeadJudgment(NoteController note, JudgmentPayload payload, float currentSongPos, bool allowProtection, List<NoteController> candidates, int goodMs, System.Action<JudgmentPayload> applyCallback)
         {
             if (!ProtectionEnabled || !allowProtection)
             {
@@ -397,7 +407,7 @@ namespace Judgment
         }
 
         // Resolve tail: returns true if stored as pending, false if applied immediately (applyCallback invoked)
-        public bool ResolveTailJudgment(NoteController note, JudgmentPayload payload, float currentSongPos, bool allowProtection, IEnumerable<NoteController> candidates, int goodMs, System.Action<JudgmentPayload> applyCallback)
+        public bool ResolveTailJudgment(NoteController note, JudgmentPayload payload, float currentSongPos, bool allowProtection, List<NoteController> candidates, int goodMs, System.Action<JudgmentPayload> applyCallback)
         {
             if (!ProtectionEnabled || !allowProtection)
             {

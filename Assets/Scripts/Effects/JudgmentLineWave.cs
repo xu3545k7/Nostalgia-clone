@@ -279,6 +279,7 @@ namespace Effects
 
         private void LateUpdate()
         {
+            using var _hp = HitchProbe.Measure("lineWave");
             float now = Time.unscaledTime;
             for (int i = waves.Count - 1; i >= 0; i--)
                 if (now - waves[i].Start >= LifeSeconds) waves.RemoveAt(i);

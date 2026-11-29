@@ -68,6 +68,23 @@ public sealed class KeyZoneBar : MonoBehaviour
     /// <summary>整條佔掉畫面底部多高。各畫面要照這個數字把自己縮短。</summary>
     public static float ReservedHeight => BarHeight;
 
+    /// <summary>條子實際佔了多少**螢幕像素**。</summary>
+    /// <remarks>
+    /// 要讓位的畫面不一定和條子同一個參考解析度（條子自己一個 2560×1440 的畫布），
+    /// 所以跨畫布換算要走像素：`ReservedScreenPixels / 自己畫布的 scaleFactor`。
+    /// 條子還沒建起來就回原始高度 —— 這裡刻意不去 Ensure 它：問一下高度不該順手生出
+    /// 一個覆蓋層畫布。
+    /// </remarks>
+    public static float ReservedScreenPixels
+    {
+        get
+        {
+            if (instance == null) return BarHeight;
+            Canvas canvas = instance.GetComponentInParent<Canvas>();
+            return BarHeight * (canvas != null ? canvas.scaleFactor : 1f);
+        }
+    }
+
     private static KeyZoneBar instance;
 
     /// <summary>

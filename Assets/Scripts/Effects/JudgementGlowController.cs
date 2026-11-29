@@ -92,6 +92,7 @@ public class JudgementGlowController : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("glowFx");
         if (liveGlows.Count == 0) return;
         float now = Time.unscaledTime;
         strandedGlows.Clear();

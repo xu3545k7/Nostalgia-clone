@@ -311,8 +311,9 @@ public partial class SimpleCarouselSettings
         pageList = BuildList(host, CategoryOrder, 1, PageMetrics.Scaled(listScale), 0f);
         pageList.DrillDown = true;
         settingsListHost = host.gameObject;
-        // 方塊版面和清單是同一層的兩份，誰看得見由 ApplyTileMode 決定。
+        // 方塊版面、清單和轉盤是同一層的三份，誰看得見由 ApplyTileMode 決定。
         BuildTileScreen(root, host);
+        BuildReelScreen(root);
         settingsPageRoot = root.gameObject;
     }
 
@@ -984,6 +985,9 @@ public partial class SimpleCarouselSettings
     public void MoveSettingFocus(int delta)
     {
         if (CategoryMenuShowing) { MoveMenuFocus(delta); return; }
+        // 轉盤優先：它和方塊版面是同一層的兩份，而 ReelShowing 只有在用琴打開
+        // 的時候才成立。
+        if (ReelShowing) { ReelLeftOrRight(delta); return; }
         if (TileModeShowing) { MoveTileFocus(delta); return; }
         CollectFocusable();
         if (focusable.Count == 0) return;
@@ -1006,6 +1010,8 @@ public partial class SimpleCarouselSettings
     public void StepFocusedSetting(int direction)
     {
         if (CategoryMenuShowing) { ConfirmSettingFocus(); return; }
+        // 轉盤的中間那一塊是「進入／完成」，不分方向 —— 兩半按下去同一件事。
+        if (ReelShowing) { ToggleReelAdjust(); return; }
         if (TileModeShowing) { StepTileFocus(direction); return; }
         if (focusedSetting < 0) { MoveSettingFocus(1); return; }
         StepSetting(focusedSetting, direction);
@@ -1227,16 +1233,19 @@ public partial class SimpleCarouselSettings
         }
 
         if (index == AddSongsIndex || index == EditSongsIndex ||
-            index == DeleteSongsIndex || index == CreateSongCategoryIndex)
+            index == DeleteSongsIndex || index == CreateSongCategoryIndex ||
+            index == LinkLibraryIndex)
         {
             RuntimeSongLibraryPanel.ManagementMode mode =
                 index == CreateSongCategoryIndex
                     ? RuntimeSongLibraryPanel.ManagementMode.CreateCategory
-                    : index == EditSongsIndex
-                        ? RuntimeSongLibraryPanel.ManagementMode.Edit
-                        : index == DeleteSongsIndex
-                            ? RuntimeSongLibraryPanel.ManagementMode.Delete
-                            : RuntimeSongLibraryPanel.ManagementMode.Add;
+                    : index == LinkLibraryIndex
+                        ? RuntimeSongLibraryPanel.ManagementMode.LinkLibrary
+                        : index == EditSongsIndex
+                            ? RuntimeSongLibraryPanel.ManagementMode.Edit
+                            : index == DeleteSongsIndex
+                                ? RuntimeSongLibraryPanel.ManagementMode.Delete
+                                : RuntimeSongLibraryPanel.ManagementMode.Add;
             RuntimeSongLibraryPanel.OpenFromSettings(
                 settingsPanel != null ? settingsPanel.transform : transform, mode);
         }
@@ -1261,6 +1270,13 @@ public partial class SimpleCarouselSettings
     /// </remarks>
     public void BackOrClose()
     {
+        // 轉盤在調整某一項的時候，「返回」先退回瀏覽那一層。一次就跳回大項清單的
+        // 話，玩家會覺得自己只是想停止調這一項、結果整類都離開了。
+        if (ReelShowing && reelAdjusting)
+        {
+            SetReelAdjusting(false);
+            return;
+        }
         if (screenMode == ScreenMode.Page && openCategory.HasValue)
         {
             UiSfx.Back();
@@ -1277,6 +1293,7 @@ public partial class SimpleCarouselSettings
         bool detail = category.HasValue;
         if (settingsMenuRoot != null) settingsMenuRoot.SetActive(!detail);
         RebuildTiles();
+        RebuildReel();
         ApplyTileMode(detail);
 
         // 換層就把游標收掉：它原本指著的那一列（或那張卡片）已經不在畫面上了。
@@ -1331,7 +1348,9 @@ public partial class SimpleCarouselSettings
         if (chromeModeGlyph != null)
             chromeModeGlyph.Kind = preview ? SettingsGlyph.Shape.Sliders : SettingsGlyph.Shape.Play;
 
-        bool inCategory = !preview && openCategory.HasValue;
+        // 轉盤版面不給「詳細模式」：那顆鈕切的是方塊和清單，而那兩份這一刻都不在
+        // 畫面上 —— 按下去會變成「什麼都沒發生」。
+        bool inCategory = !preview && openCategory.HasValue && !ReelShowing;
         if (chromeViewButton != null) chromeViewButton.SetActive(inCategory);
         // 鈕上寫的是**按下去會變成什麼**，不是現在是什麼。寫現在是什麼的開關，
         // 每個人第一次按都會按錯一次。
@@ -1350,6 +1369,7 @@ public partial class SimpleCarouselSettings
     {
         RefreshMenu();
         RefreshTiles();
+        RefreshReel();
         RefreshList(pageList);
         RefreshList(railList);
     }

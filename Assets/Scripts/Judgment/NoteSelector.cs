@@ -81,7 +81,7 @@ namespace Judgment
             int buttonId,
             float songPos,
             int goodMs,
-            IEnumerable<NoteController> candidates)
+            List<NoteController> candidates)
         {
             // 優先級照判定文件 §3.2.3 的三層：**時間 > 距離 > 位置**。
             //
@@ -103,10 +103,12 @@ namespace Judgment
                 // Slide and Trill are continuous gesture notes. Their lane
                 // contacts are accumulated by JudgmentManager and must not be
                 // consumed as ordinary one-shot taps.
-                if (string.Equals(nd.type, "slide", System.StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(nd.type, "trill", System.StringComparison.OrdinalIgnoreCase) ||
-                    nd.note_type == 4 || nd.note_type == 64)
-                    continue;
+                //
+                // 用音符自己快取好的旗標，不在這裡比字串：IsSlide / IsTrill 就是
+                // Initialize 時算的「type 對得上 **或** note_type 對得上」，和這裡原本
+                // 寫的完全同一件事，但不用每一下按鍵、每一顆候選音符都做兩次
+                // OrdinalIgnoreCase 字串比較。
+                if (n.IsSlide || n.IsTrill) continue;
 
                 // 按鍵必須在 note 的 lane 範圍內
                 if (buttonId < nd.startLane || buttonId > nd.endLane) continue;

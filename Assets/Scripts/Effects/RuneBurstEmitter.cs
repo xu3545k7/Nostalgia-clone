@@ -297,6 +297,7 @@ public class RuneBurstEmitter : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("runeFx");
         if (active.Count == 0) return;
         float deltaTime = Time.deltaTime;
 

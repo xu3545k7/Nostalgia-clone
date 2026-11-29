@@ -111,22 +111,29 @@ public class NoteJudgementMeshManager : MonoBehaviour
     /// 「底部一個顏色、頂端另一個顏色」在 C# 這一側無論怎麼寫都做不出來，只能由
     /// shader 拿它自己的 <c>uv.y</c> 去 lerp。
     /// </remarks>
+    /// <remarks>
+    /// **只在效果開始的時候寫一次就夠。** 參數塊是每個 state 自己的，<c>SetPropertyBlock</c>
+    /// 不會把它清掉，而這裡寫的十一項裡有九項是常數，另外兩項（<c>_TipBlend</c>、
+    /// <c>_FlawlessBlend</c>）只看 <c>DynamicOnTarget</c> 和 <c>Flawless</c>，
+    /// 那兩個旗標只在 <see cref="ShowEffect"/> 設定、效果跑的途中不會變。原本每一幀、
+    /// 每一根活著的光柱都重寫一次。
+    /// </remarks>
     private static void ApplyPreciseTip(EffectState state)
     {
         if (state.PropertyBlock == null) return;
-        state.PropertyBlock.SetColor("_TipColor", PreciseViolet);
-        state.PropertyBlock.SetFloat("_TipBlend",
+        state.PropertyBlock.SetColor(TipColorId, PreciseViolet);
+        state.PropertyBlock.SetFloat(TipBlendId,
             state.DynamicOnTarget ? PreciseGradientStrength : 0f);
         // 完全完美：中間金、兩側藍、最外緣一道紫。三個都是**橫向**位置的函數
         // （見 shader 裡的 sideRamp / rimRamp），紫不走垂直漸層。
-        state.PropertyBlock.SetColor("_FlawlessCore", FlawlessCore);
-        state.PropertyBlock.SetColor("_FlawlessSide", FlawlessSide);
-        state.PropertyBlock.SetColor("_FlawlessRim", FlawlessRim);
-        state.PropertyBlock.SetFloat("_FlawlessSideStart", FlawlessSideStart);
-        state.PropertyBlock.SetFloat("_FlawlessSideEnd", FlawlessSideEnd);
-        state.PropertyBlock.SetFloat("_FlawlessRimStart", FlawlessRimStart);
-        state.PropertyBlock.SetFloat("_FlawlessBlend", state.Flawless ? 1f : 0f);
-        state.PropertyBlock.SetFloat("_FlawlessCoreGain", FlawlessCoreGain);
+        state.PropertyBlock.SetColor(FlawlessCoreId, FlawlessCore);
+        state.PropertyBlock.SetColor(FlawlessSideId, FlawlessSide);
+        state.PropertyBlock.SetColor(FlawlessRimId, FlawlessRim);
+        state.PropertyBlock.SetFloat(FlawlessSideStartId, FlawlessSideStart);
+        state.PropertyBlock.SetFloat(FlawlessSideEndId, FlawlessSideEnd);
+        state.PropertyBlock.SetFloat(FlawlessRimStartId, FlawlessRimStart);
+        state.PropertyBlock.SetFloat(FlawlessBlendId, state.Flawless ? 1f : 0f);
+        state.PropertyBlock.SetFloat(FlawlessCoreGainId, FlawlessCoreGain);
     }
 
     /// <summary>完全完美時柱子兩側的顏色：藍。</summary>
@@ -263,7 +270,31 @@ public class NoteJudgementMeshManager : MonoBehaviour
         public bool PropertyBlockDirty = true;
         // Whether sorting order (relative to JudgmentLine renderer) has been applied for this effect slot.
         public bool SortingApplied;
+        // 這一格的網格。原本每一幀、每一個效果都 GetComponent<MeshFilter> 一次。
+        public Mesh Mesh;
+        // 上一次真的寫進頂點色的那組輸入（底色連 RGB 一起，和 alpha 倍率）。
+        // 完全一樣就不必再把整份頂點色推上去 —— 長條按住的那段時間這兩個都是定值，
+        // 原本每幀都在重傳同一份資料。
+        //
+        // RGB 也要比：PremiumJudgmentGlow 只讀頂點色的 alpha，但備用的
+        // Custom/UnlitVertexColor 是 v.color * _Color，RGB 真的會進畫面。
+        public Color LastGradientBase = new Color(float.NaN, float.NaN, float.NaN, float.NaN);
+        public float LastGradientAlphaMul = float.NaN;
     }
+
+    // 著色器屬性先換成整數 ID。字串版的 SetColor/SetFloat 每一次都要把字串雜湊
+    // 去查一次表，而下面這組有十二個，每一個活著的光柱每一幀都要寫一遍。
+    private static readonly int ColorId = Shader.PropertyToID("_Color");
+    private static readonly int TipColorId = Shader.PropertyToID("_TipColor");
+    private static readonly int TipBlendId = Shader.PropertyToID("_TipBlend");
+    private static readonly int FlawlessCoreId = Shader.PropertyToID("_FlawlessCore");
+    private static readonly int FlawlessSideId = Shader.PropertyToID("_FlawlessSide");
+    private static readonly int FlawlessRimId = Shader.PropertyToID("_FlawlessRim");
+    private static readonly int FlawlessSideStartId = Shader.PropertyToID("_FlawlessSideStart");
+    private static readonly int FlawlessSideEndId = Shader.PropertyToID("_FlawlessSideEnd");
+    private static readonly int FlawlessRimStartId = Shader.PropertyToID("_FlawlessRimStart");
+    private static readonly int FlawlessBlendId = Shader.PropertyToID("_FlawlessBlend");
+    private static readonly int FlawlessCoreGainId = Shader.PropertyToID("_FlawlessCoreGain");
     private readonly Dictionary<NoteController, EffectState> activePersistentEffects = new Dictionary<NoteController, EffectState>();
     // Cached JudgmentLine renderer — used once per effect activation for sorting, then not queried again.
     private Renderer _cachedJlRenderer;
@@ -432,6 +463,7 @@ public class NoteJudgementMeshManager : MonoBehaviour
             Transform = go.transform,
             Renderer = go.GetComponent<MeshRenderer>(),
             PropertyBlock = new MaterialPropertyBlock(),
+            Mesh = mf != null ? mf.mesh : null,
             Busy = false
         };
 
@@ -691,7 +723,7 @@ public class NoteJudgementMeshManager : MonoBehaviour
         ApplyVerticalGradient(state, 1f); // 初始化頂到底的透明漸層（ShowEffect 時執行一次）
         if (state.Renderer != null && state.PropertyBlock != null)
         {
-            state.PropertyBlock.SetColor("_Color", TintFor(state));
+            state.PropertyBlock.SetColor(ColorId, TintFor(state));
             ApplyPreciseTip(state);
             state.Renderer.SetPropertyBlock(state.PropertyBlock);
         }
@@ -1438,20 +1470,38 @@ public class NoteJudgementMeshManager : MonoBehaviour
     private void ApplyVerticalGradient(EffectState state, float alphaMultiplier)
     {
         if (state == null || state.Renderer == null) return;
-        var mf = state.GameObject != null ? state.GameObject.GetComponent<MeshFilter>() : null;
-        if (mf == null || mf.mesh == null) return;
-        var mesh = mf.mesh;
-
-        // Reuse pre-allocated Color array (avoids new Color[] every frame).
-        var cols = state.VertexColors;
-        if (cols == null || cols.Length != mesh.vertexCount)
+        // 網格在建立這一格的時候就抓好了。原本每一幀、每一根光柱都要 GetComponent 一次。
+        var mesh = state.Mesh;
+        if (mesh == null)
         {
-            cols = new Color[mesh.vertexCount];
-            state.VertexColors = cols;
+            var mf = state.GameObject != null ? state.GameObject.GetComponent<MeshFilter>() : null;
+            if (mf == null || mf.mesh == null) return;
+            mesh = mf.mesh;
+            state.Mesh = mesh;
         }
 
         float bottomA = Mathf.Clamp01(state.BaseColor.a * alphaMultiplier);
         float topA    = Mathf.Clamp01(state.BaseColor.a * gradientTopAlpha * alphaMultiplier);
+        // 底色和 alpha 倍率都沒變就不要再推一次頂點色：mesh.colors 的賦值是一次
+        // 原生上傳，而按住長條的那段時間這兩個都是定值。
+        if (state.LastGradientBase == state.BaseColor &&
+            state.LastGradientAlphaMul == alphaMultiplier &&
+            state.VertexColors != null && state.VertexIsTop != null &&
+            state.VertexColors.Length == mesh.vertexCount)
+        {
+            return;
+        }
+        state.LastGradientBase = state.BaseColor;
+        state.LastGradientAlphaMul = alphaMultiplier;
+
+        int vertexCount = mesh.vertexCount;
+        // Reuse pre-allocated Color array (avoids new Color[] every frame).
+        var cols = state.VertexColors;
+        if (cols == null || cols.Length != vertexCount)
+        {
+            cols = new Color[vertexCount];
+            state.VertexColors = cols;
+        }
         // 這裡只管 alpha 的上下漸層。顏色由 shader 的 _Color / _TipColor 決定 ——
         // 實際在用的 PremiumJudgmentGlow 只讀頂點色的 alpha，RGB 寫了也不會進去。
         Color bottom  = new Color(state.BaseColor.r, state.BaseColor.g, state.BaseColor.b, bottomA);
@@ -1459,9 +1509,9 @@ public class NoteJudgementMeshManager : MonoBehaviour
 
         // Use pre-computed top/bottom flags — avoids mesh.vertices managed array copy every call.
         var isTop = state.VertexIsTop;
-        if (isTop != null && isTop.Length == mesh.vertexCount)
+        if (isTop != null && isTop.Length == vertexCount)
         {
-            for (int i = 0; i < mesh.vertexCount; i++)
+            for (int i = 0; i < vertexCount; i++)
                 cols[i] = isTop[i] ? top : bottom;
         }
         else
@@ -1485,6 +1535,7 @@ public class NoteJudgementMeshManager : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("judgeMeshUpd");
         float now = Time.unscaledTime;
         for (int i = 0; i < effectPool.Count; i++)
         {
@@ -1576,8 +1627,9 @@ public class NoteJudgementMeshManager : MonoBehaviour
                 // alpha 的算法一字不改：TintFor 只動 RGB，a 還是 BaseColor.a。
                 var c = TintFor(state);
                 c.a *= alpha;
-                state.PropertyBlock.SetColor("_Color", c);
-                ApplyPreciseTip(state);
+                state.PropertyBlock.SetColor(ColorId, c);
+                // ApplyPreciseTip 不在這裡：它寫的十一項在效果跑的途中都不會變，
+                // 而參數塊是這個 state 自己的，ShowEffect 寫過就一直留著。
                 state.Renderer.SetPropertyBlock(state.PropertyBlock);
             }
             state.PropertyBlockDirty = false;

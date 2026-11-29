@@ -75,6 +75,13 @@ public class JudgmentManager : MonoBehaviour
             new System.Collections.Generic.Dictionary<NoteController, ActiveGestureState>();
         private readonly System.Collections.Generic.List<NoteController> gestureNotesScratch =
             new System.Collections.Generic.List<NoteController>();
+
+        /// <summary>
+        /// 目前活著的滑奏／顫音。<see cref="activeNotes"/> 的子集，由
+        /// <see cref="RegisterNote"/> 和 <see cref="UnregisterNote"/> 維護。
+        /// </summary>
+        private readonly System.Collections.Generic.HashSet<NoteController> activeGestureNotes =
+            new System.Collections.Generic.HashSet<NoteController>();
         private readonly System.Collections.Generic.Dictionary<int, NoteData> slideNotesByIndex =
             new System.Collections.Generic.Dictionary<int, NoteData>();
         private Chart indexedSlideChart;
@@ -1273,7 +1280,7 @@ public class JudgmentManager : MonoBehaviour
                 return true;
             }
 
-            if (HoldJudgment.IsHoldLikeNote(c) || c.IsSoft || IsGestureNote(nd)) return false;
+            if (HoldJudgment.IsHoldLikeNote(c) || c.IsSoft || c.IsSlide || c.IsTrill) return false;
 
             bool brushRisk = HasEarlierRivalWithinLock(c, buttonId, songPos);
             float early = nd.startTime - songPos;
@@ -1379,7 +1386,7 @@ public class JudgmentManager : MonoBehaviour
                 // 已經按住的長條頭不會再被判中一次，不是對手。
                 if (activeHoldStates.ContainsKey(other)) continue;
                 NoteData od = other.NoteData;
-                if (od == null || IsGestureNote(od)) continue;
+                if (od == null || other.IsSlide || other.IsTrill) continue;
                 if (od.startTime + InputProtection.LockLaterThanMs >= nd.startTime) continue;
                 if (songPos > od.startTime + goodMs) continue;
                 if (od.startTime - songPos > goodMs + AbsorbWindowMs) continue;
@@ -1682,23 +1689,24 @@ public class JudgmentManager : MonoBehaviour
         private NoteController RegisterGestureInput(int lane, float songPos)
         {
             NoteController matchedTrill = null;
-            foreach (var note in activeNotes)
+            // 只走滑奏／顫音那一份清單。原本這裡掃全部音符，而這個函式是每一下實體
+            // 按鍵都會進來一次 —— 一個和弦就是六次全掃。
+            foreach (var note in activeGestureNotes)
             {
                 if (note == null) continue;
-                // 先看便宜的資料欄位：絕大多數音符不是滑奏或顫音，不必去碰 IsActive。
                 var data = note.NoteData;
-                if (!IsGestureNote(data)) continue;
+                if (data == null) continue;
                 if (!note.IsActive || note.IsJudged || note.IsJudgmentSuppressed) continue;
                 int minLane;
                 int maxLane;
-                if (IsSlideNote(data)) GetSlideContactRange(data, out minLane, out maxLane);
+                if (note.IsSlide) GetSlideContactRange(data, out minLane, out maxLane);
                 else
                 {
                     minLane = Mathf.Min(data.startLane, data.endLane);
                     maxLane = Mathf.Max(data.startLane, data.endLane);
                 }
                 if (lane < minLane || lane > maxLane) continue;
-                float earlyWindow = IsSlideNote(data) ? slideContactGraceMs : goodMs;
+                float earlyWindow = note.IsSlide ? slideContactGraceMs : goodMs;
                 if (songPos < data.startTime - earlyWindow || songPos > data.endTime + slideContactGraceMs) continue;
 
                 var state = GetGestureState(note);
@@ -1897,10 +1905,10 @@ public class JudgmentManager : MonoBehaviour
         private void ProcessGestureNotes(float songPos)
         {
             gestureNotesScratch.Clear();
-            foreach (var note in activeNotes)
+            foreach (var note in activeGestureNotes)
             {
                 if (note == null || !note.IsActive || note.IsJudged || note.IsJudgmentSuppressed) continue;
-                if (IsGestureNote(note.NoteData)) gestureNotesScratch.Add(note);
+                gestureNotesScratch.Add(note);
             }
 
             float trillGapMs = Mathf.Max(50f, trillMaximumInputGapSeconds * 1000f);
@@ -1921,14 +1929,14 @@ public class JudgmentManager : MonoBehaviour
                     state.touched = true;
                     state.lastInputSongPosMs = songPos;
                     state.lastLane = Mathf.RoundToInt((data.startLane + data.endLane) * 0.5f);
-                    if (firstDebugContact && IsTrillNote(data))
+                    if (firstDebugContact && note.IsTrill)
                     {
                         try { note.BeginStreamingJudgment(data.startTime); } catch { }
                     }
                     PulseGestureContact(state, songPos);
                 }
 
-                if (IsSlideNote(data))
+                if (note.IsSlide)
                 {
                     if (songPos >= data.startTime - slideContactGraceMs &&
                         songPos <= data.endTime + slideContactGraceMs &&
@@ -2166,7 +2174,7 @@ public class JudgmentManager : MonoBehaviour
             if (earlierData == null || laterData == null) return false;
             // Slide chains intentionally overlap in both time and lanes. Trill also spans a
             // range for its whole duration. Neither may participate in TAP overlap suppression.
-            if (IsGestureNote(earlierData) || IsGestureNote(laterData)) return false;
+            if (earlier.IsSlide || earlier.IsTrill || later.IsSlide || later.IsTrill) return false;
             if (laterData.startTime <= earlierData.startTime) return false;
             if (!HasLaneRangeOverlap(earlierData, laterData)) return false;
             if (!HasTimeRangeOverlap(earlierData, laterData)) return false;
@@ -2261,7 +2269,7 @@ public class JudgmentManager : MonoBehaviour
                     // Gesture heads were already registered by
                     // RegisterGestureInput. Treating another Trill as a Tap
                     // here would destroy its entire remaining body.
-                    if (IsGestureNote(ond)) continue;
+                    if (other.IsSlide || other.IsTrill) continue;
                     if (Mathf.Abs(ond.startTime - primaryStart) > coJudgeWindowMs) continue;
                     if (!HasLaneRangeOverlap(primaryNd, ond)) continue;
                     // Co-judge: this note shares the input
@@ -4401,18 +4409,20 @@ public class JudgmentManager : MonoBehaviour
             float songPos = GetSongPositionMs();
             UpdateSettingsPreviewCombo(songPos);
             // 暫定判定要在誤觸結算之前：作廢或套用的結果會決定周圍的按鍵被不被吃掉。
-            ProcessProvisionalPresses(songPos);
-            ProcessMelodyChecks(songPos);
+            // 每一段各自量：judgeUpdate 一格花掉 3ms 的時候，光知道總數沒辦法動手。
+            // 探針的成本是每段兩次取時間戳，和這裡任何一段的工作量比都可以忽略。
+            using (HitchProbe.Measure("judProvisional")) ProcessProvisionalPresses(songPos);
+            using (HitchProbe.Measure("judMelody")) ProcessMelodyChecks(songPos);
             FlushPendingStrays();
-            ProcessGestureNotes(songPos);
-            ProcessOverlappedJudgmentSuppressions(songPos);
-            ProcessHeldHoldContacts(songPos);
-            ProcessHoldExtraAwards(songPos);
-            FinalizeExpiredHolds(songPos);
+            using (HitchProbe.Measure("judGesture")) ProcessGestureNotes(songPos);
+            using (HitchProbe.Measure("judOverlap")) ProcessOverlappedJudgmentSuppressions(songPos);
+            using (HitchProbe.Measure("judHoldContact")) ProcessHeldHoldContacts(songPos);
+            using (HitchProbe.Measure("judHoldExtra")) ProcessHoldExtraAwards(songPos);
+            using (HitchProbe.Measure("judExpire")) FinalizeExpiredHolds(songPos);
             // Flush HUD update once per frame (dirty flag set by TryIncrementStats).
-            if (_hudDirty) { _hudDirty = false; RefreshHudStats(); }
+            if (_hudDirty) { _hudDirty = false; using (HitchProbe.Measure("judHud")) RefreshHudStats(); }
             // 版面之後才動，不然這一幀的縮放會被 StyleClassicalHudText 拍回 1。
-            UpdateComboFlourish();
+            using (HitchProbe.Measure("judCombo")) UpdateComboFlourish();
         }
 
         /// <summary>
@@ -4868,6 +4878,11 @@ public class JudgmentManager : MonoBehaviour
         {
             if (note == null) return;
             activeNotes.Add(note);
+            // 滑奏／顫音另外記一份：它們佔比極低，而找它們的兩條路一條是
+            // **每一次按鍵**（RegisterGestureInput）、一條是每一格（ProcessGestureNotes）。
+            // 池子裡的音符會換身份，所以兩個方向都要處理。
+            if (note.IsSlide || note.IsTrill) activeGestureNotes.Add(note);
+            else activeGestureNotes.Remove(note);
             try { untrackedHoldLastCheck[note] = float.MinValue; } catch { }
         }
 
@@ -4875,6 +4890,7 @@ public class JudgmentManager : MonoBehaviour
         {
             if (note == null) return;
             activeNotes.Remove(note);
+            activeGestureNotes.Remove(note);
             activeGestureStates.Remove(note);
             // 音符物件會被物件池拿去當下一顆音符用。暫定中的判定若留著，會套到別顆上。
             if (_provisionalPresses.TryGetValue(note, out ProvisionalPress provisional))
@@ -4942,7 +4958,12 @@ public class JudgmentManager : MonoBehaviour
         // Protection & pending handling migrated into JudgmentProtection
 
         // 依歌曲位置取得「時間窗內」的可判定音符，避免頻繁全掃 activeNotes。
-        private System.Collections.Generic.IEnumerable<NoteController> GetNearbyNotes(float songPos)
+        //
+        // 回傳型別是 **List 而不是 IEnumerable**，這一點不能改回去：回傳 IEnumerable
+        // 的話，每一句 foreach 都會把 List 的結構迮d器裝箱成一個物件（一次配置），
+        // 而且裡面每一步 MoveNext/Current 都變成介面呼叫。這張清單一幀被迮d十幾次
+        // （每一下按鍵自己就要五六次），那是按一下就丸下來的垃垃。
+        private System.Collections.Generic.List<NoteController> GetNearbyNotes(float songPos)
         {
             // 若與上次 songPos 差異極小，直接重用 cache。
             //
@@ -4979,7 +5000,7 @@ public class JudgmentManager : MonoBehaviour
                     // Long Hold/Trill bodies remain relevant to head
                     // protection even when their start lies outside the small
                     // Tap lookup window.
-                    bool sustainedOverlap = (HoldJudgment.IsHoldLikeNote(n) || IsGestureNote(nd)) &&
+                    bool sustainedOverlap = (n.IsHoldLike || n.IsSlide || n.IsTrill) &&
                         nd.endTime >= minTime && nd.startTime <= maxTime;
                     if (!sustainedOverlap) continue;
                 }

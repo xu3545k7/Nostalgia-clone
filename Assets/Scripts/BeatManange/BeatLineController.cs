@@ -95,6 +95,7 @@ public class BeatLineController : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("beatLine");
         // early-out if conductor not ready
         if (conductor == null || !conductor.isActive) return;
 
@@ -231,6 +232,7 @@ public class BeatLineController : MonoBehaviour
 
     void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("beatLineLate");
         if (_hasPendingPosition)
         {
             transform.localPosition = _pendingLocalPosition;

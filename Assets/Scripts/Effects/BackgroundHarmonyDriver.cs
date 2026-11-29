@@ -297,6 +297,7 @@ namespace Effects
 
         private void Update()
         {
+            using var _hp = HitchProbe.Measure("bgHarmony");
             // 玻璃化和歌曲進度無關，所以放在 conductor 檢查之前——不然在選曲畫面
             // 或還沒開始播的時候拉滑桿，會完全沒有反應。
             ApplyTrackGlass();

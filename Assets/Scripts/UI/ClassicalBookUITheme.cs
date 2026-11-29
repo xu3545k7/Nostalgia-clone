@@ -481,6 +481,38 @@ public static class ClassicalBookUITheme
     }
 
     /// <summary>
+    /// 把這段字排成**指定語言**的字面，而不是目前介面語言的字面。
+    /// </summary>
+    /// <remarks>
+    /// 開場的語言選單是整個遊戲唯一一個「目前語言」決定不了字型的畫面：五種語言
+    /// 的名字同時在畫面上，各要自己那一套字面（見 <c>LanguageChoiceCard</c>）。
+    ///
+    /// 先走一次 <see cref="ResolveElegantFont"/>：四份 CJK 字型是在那裡面才被建
+    /// 出來的，少了這一步第一次問就全是 null。
+    /// </remarks>
+    public static void ApplyFontFor(TextMeshProUGUI text, AppLanguage language)
+    {
+        if (text == null) return;
+        TMP_FontAsset resolved = ResolveElegantFont(text.font);
+        switch (language)
+        {
+            case AppLanguage.SimplifiedChinese:
+                resolved = simplifiedCjkFont != null ? simplifiedCjkFont : traditionalCjkFont;
+                break;
+            case AppLanguage.TraditionalChinese:
+                resolved = traditionalCjkFont != null ? traditionalCjkFont : simplifiedCjkFont;
+                break;
+            case AppLanguage.Japanese:
+                resolved = japaneseFont != null ? japaneseFont : traditionalCjkFont;
+                break;
+            case AppLanguage.Korean:
+                resolved = koreanFont != null ? koreanFont : traditionalCjkFont;
+                break;
+        }
+        if (resolved != null) text.font = resolved;
+    }
+
+    /// <summary>
     /// Applies a font to user/library-authored content without converting its
     /// appearance to the selected UI language. Song titles, artists and category
     /// names can legitimately remain Japanese or Traditional Chinese in every UI.

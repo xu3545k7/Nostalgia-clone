@@ -306,6 +306,7 @@ public class BeatLineSpawner : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("beatSpawn");
         // Prefer 2D prefab; log an error if beatLinePrefab2D is missing.
         if (!isInitialized || conductor == null || !conductor.isActive || beatLinePrefab2D == null)
         {

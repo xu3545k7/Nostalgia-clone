@@ -108,6 +108,34 @@ public enum AppLanguage { TraditionalChinese, English, SimplifiedChinese, Japane
 [System.Serializable]
 public enum ComboDisplayPosition { TopLeft, TopCenter, Track, Center }
 
+/// <summary>
+/// 一份設定。這裡的欄位初始值就是**新玩家第一次開遊戲拿到的那一份**。
+/// </summary>
+/// <remarks>
+/// **這些數字是量出來的，不是挑出來的。** 2026-11-29 直接讀作者自己那一份存檔
+/// （PlayerPrefs 的 GameSettings），把他實際在玩的值搬過來當基準線。原本的初始值
+/// 是各欄位分別加進來時隨手給的，湊在一起不是任何人真的會用的組合：流速 80
+/// （實際在玩的是 170）、音符用拋物線落下（實際在玩的是傾斜）、軌道是實心大理石
+/// （實際在玩的是全玻璃）、鋼琴音量 0.5×0.5。
+///
+/// 改初始值**不會動到任何已經存過設定的人** —— 讀檔是 JsonUtility 覆蓋到物件上，
+/// 存檔裡有的欄位一律贏過這裡。所以這一份只對「沒有設定檔」的人生效，也不需要
+/// 版本遷移。
+///
+/// **刻意沒有照搬的六個：**
+/// * <see cref="preferredDifficultyTier"/> — 那是「上一次挑了哪一階」而不是預設；
+///   -1 的意思是「還沒挑過」，樂譜書靠它決定要不要預選（見
+///   <c>SongScoreBookOverlay.FocusDefault</c>）。照搬會讓新玩家每一首都開在 REAL。
+/// * <see cref="perfectMs"/>／<see cref="greatMs"/>／<see cref="goodMs"/> —
+///   存檔裡是 50/100/150，那是 2026-09-22 之前的舊初始值留下來的（讀檔會保留舊
+///   欄位，所以新的初始值從來沒套用到他身上），而 41/82/108 是照本家判定文件
+///   訂的，設定頁也沒有這一項可調。那不是他挑的值。
+/// * <see cref="spatialStopWindowMs"/> — 同樣是舊存檔殘留，而且這個欄位已經沒有
+///   作用（鄰鍵保護改成 InputProtection 的固定規則）。
+/// * <see cref="pianoVoiceOption"/> — 他的 3 剛好等於桌機的平台預設
+///   （<c>PerformanceSettings.DefaultVoiceOption</c>），而 -1 的意思是「跟著平台
+///   走」，在平板上會自己降一階。寫死反而更差。
+/// </remarks>
 [System.Serializable]
 public class GameSettings
 {
@@ -126,7 +154,9 @@ public class GameSettings
     public float trackComboScreenHeight = 0.35f;
 
     [Header("Input Mode")]
-    public InputModeType inputMode = InputModeType.Keyboard;
+    // 這是一款彈琴的遊戲，預設就該收琴。電腦鍵盤不受影響：KeyboardInputAdapter
+    // 根本不看這個欄位，任何模式下按鍵都照樣送進判定，所以沒有琴的人不會卡住。
+    public InputModeType inputMode = InputModeType.MIDI;
 
     [Tooltip("MidiAdaptive: the MIDI note for each of the 28 lanes, picked from a key sweep. -1 = lane unused. Empty = not calibrated.")]
     public int[] midiAdaptiveLaneNotes = new int[0];
@@ -136,18 +166,19 @@ public class GameSettings
     public VisualLayoutMode visualLayoutMode = VisualLayoutMode.General;
 
     [Header("Audio Settings")]
+    // 0：琴鍵本來就會發出鋼琴聲，再疊一層打擊音效只是把它蓋掉。
     [Range(0f, 1f)]
-    public float hitSoundVolume = 1.0f;
+    public float hitSoundVolume = 0f;
 
     [Range(0f, 1f)]
-    public float musicVolume = 0.5f;
+    public float musicVolume = 0.8f;
 
     [Range(0f, 1f)]
-    public float pianoVolume = 0.5f;
+    public float pianoVolume = 1f;
 
     [Header("Gameplay Settings")]
     [Range(10f, 2000f)]
-    public float defaultSpeed = 80f;
+    public float defaultSpeed = 170f;
     /// <summary>
     /// 流速跟著譜面的音符密度走。**預設關掉**，關掉就是固定的單位/秒。
     /// </summary>
@@ -168,13 +199,14 @@ public class GameSettings
     public float noteVisualHeight = 2f;
 
     [Tooltip("音符怎麼落下：0 = 傾斜（照鏡頭俯角的直線），1 = 拋物線（本家：先上拋再落到判定線）。")]
-    public int noteFallMode = 1;
+    // 預設傾斜。拋物線是本家的做法，但它把音符推離鍵道的正上方，讀譜要多繞一層。
+    public int noteFallMode = 0;
 
     [Tooltip("拋物線的頂點比判定線高出畫面高度的幾成。只有拋物線模式會用到。本家的比例約 0.58。")]
     [Range(0f, 1f)]
-    public float noteArcHeight = 0.45f;
-    public float noteArcLengthUnits = 160f;
-    public float noteArcSpawnUnits = 160f;
+    public float noteArcHeight = 0.3f;
+    public float noteArcLengthUnits = 40f;
+    public float noteArcSpawnUnits = 50f;
     public int noteArcCurve = 0;
 
     [Tooltip("練習模式：不計分、不放背景音樂、可以改速度。")]
@@ -185,23 +217,25 @@ public class GameSettings
     public float practiceSpeed = 1f;
 
     [Tooltip("演奏會模式：誤觸的鍵會亮紅燈，打在音符正中央的鍵才拿得到滿分。")]
-    public bool recitalMode = false;
+    // 預設開著。這是這個版本真正的玩法，而且選曲畫面一個鍵就切回練習。
+    public bool recitalMode = true;
 
     [Tooltip("玩家上一次挑的難度階（0 Normal…4 特殊）。-1 表示還沒挑過。")]
     public int preferredDifficultyTier = -1;
 
     [Tooltip("Player scale applied to the automatic judgment MESH height. 1 keeps the authored size.")]
     [Range(0.25f, 4f)]
-    public float judgmentMeshHeight = 1f;
+    public float judgmentMeshHeight = 0.75f;
 
     [Tooltip("Move judgment MESH and hit particles along the chart time axis so FAST/SLOW timing is visible.")]
-    public bool timingSensitiveJudgmentVisuals = true;
+    // 關著。打擊特效跟著誤差前後移動，看起來像判定線在晃。
+    public bool timingSensitiveJudgmentVisuals = false;
 
     [Tooltip("Show the layered rotating magic circle while a Hold is being pressed. Hold particles remain active when this decoration is hidden.")]
     public bool holdMagicCircleEnabled = true;
 
     [Tooltip("Automatically reposition the ivory keyboard so its player-side edge stays at the bottom of the screen.")]
-    public bool autoAlignKeyboardToScreenBottom = true;
+    public bool autoAlignKeyboardToScreenBottom = false;
 
     [Tooltip("Master opacity for the Track border and seven-lane guide lines.")]
     [Range(0f, 1f)]
@@ -213,20 +247,21 @@ public class GameSettings
     // 軌道玻璃化：0 = 實心大理石，1 = 只把背景壓暗的一片玻璃。做的不是把材質淡出
     // （那會讓大理石整個不見，影片遮罩那邊就踩過），而是預乘 alpha 讓出後面的背景。
     [Tooltip("How much the track becomes a pane of glass that only darkens the background behind it.")]
+    // 預設全玻璃：曲繪和背景影片看得見，軌道只負責把它壓暗。
     [Range(0f, 1f)]
-    public float trackGlass = 0f;
+    public float trackGlass = 1f;
 
     // 全玻璃時背景最多能透過來多少。音符是紅藍玻璃質感，底下太亮就分不出來。
     [Tooltip("How much background still shows through at full glass. 0.55 = background at 45%.")]
     [Range(0.2f, 1f)]
-    public float trackGlassFloor = 0.55f;
+    public float trackGlassFloor = 0.75f;
 
     // 背景（金色塵埃＋漸層天空盒）跟著曲子調性中心變色的強度。1 = 實測校準的幅度
     // （五度圈每步 10 度，整首歌偏移中位 10 度、最大 60 度）；2 是刻意誇張，用來
     // 確認它真的在動。0 完全關掉。
     [Tooltip("How strongly the background colour follows the music's key centre. 0 = off, 1 = calibrated, 2 = exaggerated.")]
     [Range(0f, 2f)]
-    public float backgroundHarmonyStrength = 1f;
+    public float backgroundHarmonyStrength = 0.9f;
 
     [Header("Gameplay - Judgment")]
     public bool judgmentMode = true; // when true, use manual judgment mode driven by button mappings
@@ -234,7 +269,7 @@ public class GameSettings
     public float judgePopupZOffset = 0f;
 
     [Tooltip("Height the judge popup flies to (camera-up units from judgment line). Min 30.")]
-    public float judgePopupHeight = 30f;
+    public float judgePopupHeight = 40f;
 
     [Tooltip("Judgment offset in milliseconds. Positive counters FAST; negative counters SLOW/LATE.")]
     public float judgmentOffsetMs = 0f;
@@ -247,11 +282,11 @@ public class GameSettings
     public float cameraZ = -20f;
 
     [Tooltip("Rotation X (degrees) for the main camera. Adjusts the camera's X Euler angle.")]
-    public float cameraRotX = 50f;
+    public float cameraRotX = 55f;
 
     [Header("Judgment Line")]
     [Range(0.12f, 0.55f)]
-    public float judgmentLineScreenHeight = 0.28f;
+    public float judgmentLineScreenHeight = 0.25f;
     // Debug mode toggle exposed to UI
     public bool debugMode = false;
 
@@ -316,7 +351,10 @@ public class GameSettings
     public int earlyClaimLimitMs = 0;
 
     [Tooltip("Rewrite a judgment when a closer press arrives while the note's window is still open. Same fix as the early-claim limit without the missed notes; set earlyClaimLimitMs to 0 when using it.")]
-    public bool retimeBetterPress = false;
+    // 下面三個欄位是一組：judgmentPreset、inputFrameMode 和這一個合起來就是
+    // JudgmentPreset.Responsive 寫下的那一組值。要改預設得三個一起改，不然設定頁
+    // 顯示「反應優先」而底下的值卻不是它。
+    public bool retimeBetterPress = true;
 
     [Tooltip("Draw the scrolling pedal cues on the track. Off hides them entirely, which is also the quickest way to tell whether a glowing bar lying across the track is one of them.")]
     public bool showPedalCues = true;
@@ -335,7 +373,9 @@ public class GameSettings
     public int pianoVoiceOption = -1;
 
     [Tooltip("Which judgment preset is in force. 0 responsive, 1 classic, 2 custom.")]
-    public int judgmentPreset = (int)JudgmentPreset.Custom;
+    // 新玩家從「反應優先」開始，而不是從「自訂」—— 自訂的意思是「這一組由玩家
+    // 決定」，拿它當第一次開遊戲的狀態，等於要他先懂十幾個旋鈕才有手感。
+    public int judgmentPreset = (int)JudgmentPreset.Responsive;
 
     [Tooltip("How far the player's own touch is mapped onto the chart's velocity scale. 0 plays exactly as hard as the key was struck; 1 reads every strike against the player's own average.")]
     [Range(0f, 1f)]
@@ -354,9 +394,11 @@ public class GameSettings
 
     [Range(0, 60)]
     [Tooltip("Performance mode only: the whole judgment window is scaled onto this much deviation around the chart's time, so rushing still sounds like rushing without wrecking the rhythm. 0 sounds every note exactly when the key went down.")]
-    public int pianoPerformanceSpreadMs = 20;
+    // 0：按下去就是那一刻發聲。任何>0 的值都是把聲音往譜面的時間拉，彈琴的人
+    // 聽得出來那不是自己的手。
+    public int pianoPerformanceSpreadMs = 0;
     /// <summary>動態係數：把譜面的力度差距以這首曲子的中間值為軸放大幾倍。</summary>
-    public float pianoDynamicExpansion = 1.6f;
+    public float pianoDynamicExpansion = 2f;
     [Tooltip("Enable layered piano preview playback on the song selection screen when available.")]
     public bool enablePianoPreview = true;
 
@@ -364,7 +406,24 @@ public class GameSettings
     public bool playHiddenSubNotes = true;
 
     [Tooltip("Where gameplay piano sound comes from: the recorded stem, or notes synthesised as you hit them.")]
-    public PianoSoundMode pianoSoundMode = PianoSoundMode.GameRecording;
+    // Hardcore：每一顆音都是自己彈出來的，漏掉就是真的沒有聲音。GameRecording
+    // 放的是預錄的鋼琴軌，不管彈得怎樣聽起來都一樣完整 —— 對練琴沒有意義。
+    public PianoSoundMode pianoSoundMode = PianoSoundMode.Hardcore;
+
+    [Tooltip("How much room the synthesised piano sits in: stereo spread across the keys plus a shared reverb bus. 0 is the dry, dead-centre sound.")]
+    // 取樣是單聲道、而且完全乾的，所以預設的聲音是一台「所有音都從同一個點發出
+    // 來、而且不在任何房間裡」的鋼琴。這一項同時給它寬度和房間，見
+    // PianoVoiceManager 的 PanFor / EnsureRoomBus。
+    [Range(0f, 1f)]
+    public float pianoSpace = 0.6f;
+
+    [Tooltip("How strongly a struck note excites the other strings while the pedal is down. 0 plays each note as an isolated recording.")]
+    // 踏板踩著的時候所有制音器都抬起來，敲一顆音會透過琴板把能量送進對得上泛音的
+    // 其他弦。取樣鋼琴最像合成器的地方就是少了這件事：每顆音都是一段各自獨立的
+    // 錄音，彼此之間什麼都沒發生。見 PianoVoiceManager.ExciteSympathetic。
+    [Range(0f, 1f)]
+    public float pianoResonance = 0.5f;
+
     [Range(0f, 2f)]
     [Tooltip("Volume of the synthesised piano in the two performance modes. Above 1 is clean gain, not compression.")]
     // The samples are peak-normalised and then scaled by the measured velocity
@@ -372,7 +431,9 @@ public class GameSettings
     // real piano does. Making up that difference belongs here, where it is a
     // plain multiply, rather than in the samples, where the only way to raise
     // loudness is to squash the attack transients the instrument lives on.
-    public float pianoVoiceVolume = 1.6f;
+    // 1.0 配上 pianoVolume = 1.0。這兩個是相乘的，所以和舊的 1.6×0.5 幾乎同樣
+    // 響度，只是把餘裕留在後面那一級。
+    public float pianoVoiceVolume = 1f;
     [Range(1, 127)]
     [Tooltip("Velocity used for a key that hits no note in Performance mode, so mistakes are audible without burying the melody.")]
     public int wrongKeyVelocity = 60;
@@ -401,9 +462,10 @@ public class GameSettings
     public JudgmentTiming judgmentTiming = JudgmentTiming.Precise;
 
     [Tooltip("How far the 16.66ms input frame reaches: off, judgment+sound, or sound only.")]
+    // 預設 Off，見上面 retimeBetterPress 那一段：這是「反應優先」的一部分。
     // 官方的防擦碰是規則自帶的：同幀內一顆音符判定成功之後，落在它左右各 3 格
     // 的按鍵全部失效。SoundOnly 只讓聲音等幀，判定和畫面照樣即時。
-    public InputFrameMode inputFrameMode = InputFrameMode.Full;
+    public InputFrameMode inputFrameMode = InputFrameMode.Off;
 
     [Tooltip("Hold a soft note-on this long to see whether a louder neighbour follows. 0 disables look-ahead.")]
     [Range(0f, 40f)]
@@ -559,9 +621,21 @@ public class SettingsManager : MonoBehaviour
         //Debug.Log("Settings saved");
     }
 
+    /// <summary>
+    /// 這台機器上還沒有任何設定檔 —— 這一輪是第一次開遊戲。
+    /// </summary>
+    /// <remarks>
+    /// 在讀檔的那一刻就記下來，不是之後去問 <c>PlayerPrefs.HasKey</c>：任何一次
+    /// 存檔都會讓那個問題從此回答「有」，而開場要問的事（先選語言，見
+    /// <c>LanguageChoiceCard</c>）發生在選曲畫面 Start，已經晚於好幾個會順手存檔
+    /// 的地方。
+    /// </remarks>
+    public static bool FirstRun { get; private set; }
+
     public void LoadSettings()
     {
         bool settingsChanged = false;
+        FirstRun = !PlayerPrefs.HasKey(SETTINGS_KEY);
         if (PlayerPrefs.HasKey(SETTINGS_KEY))
         {
             string json = PlayerPrefs.GetString(SETTINGS_KEY);
@@ -2042,6 +2116,34 @@ public class SettingsManager : MonoBehaviour
     public float MistouchCueHeight => gameSettings != null
         ? Mathf.Clamp(gameSettings.mistouchCueHeight, 0f, 3f)
         : 1f;
+
+    /// <summary>鋼琴的空間感：鍵道展開的寬度加上共用的房間。0 ＝ 原本的乾聲。</summary>
+    public float PianoSpace => gameSettings != null
+        ? Mathf.Clamp01(gameSettings.pianoSpace)
+        : 0.6f;
+
+    public void SetPianoSpace(float value)
+    {
+        if (gameSettings == null) return;
+        float clamped = Mathf.Clamp01(value);
+        if (Mathf.Approximately(gameSettings.pianoSpace, clamped)) return;
+        gameSettings.pianoSpace = clamped;
+        SaveSettings();
+    }
+
+    /// <summary>踏板下的弦共鳴有多強。0 ＝ 每顆音各自獨立。</summary>
+    public float PianoResonance => gameSettings != null
+        ? Mathf.Clamp01(gameSettings.pianoResonance)
+        : 0.5f;
+
+    public void SetPianoResonance(float value)
+    {
+        if (gameSettings == null) return;
+        float clamped = Mathf.Clamp01(value);
+        if (Mathf.Approximately(gameSettings.pianoResonance, clamped)) return;
+        gameSettings.pianoResonance = clamped;
+        SaveSettings();
+    }
 
     public void SetMistouchCueHeight(float value)
     {

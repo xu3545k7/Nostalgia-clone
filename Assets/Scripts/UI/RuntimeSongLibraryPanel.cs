@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -18,7 +18,10 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
         Add,
         Edit,
         Delete,
-        CreateCategory
+        CreateCategory,
+
+        /// <summary>連結一個放在別處的曲庫，曲子留在原地。</summary>
+        LinkLibrary
     }
 
     private static RuntimeSongLibraryPanel activeInstance;
@@ -57,12 +60,23 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
     private GameObject selectionGroup;
     private GameObject difficultyManagementGroup;
     private GameObject categoryGroup;
+    private GameObject linkGroup;
+    private TMP_InputField linkPathInput;
+    private RectTransform linkListRoot;
     private List<ExternalSongLibrary.DifficultyInfo> difficultyInfos =
         new List<ExternalSongLibrary.DifficultyInfo>();
     private int selectedDifficultyIndex = -1;
     private ManagementMode managementMode;
     private float deleteArmedUntil;
     private float difficultyDeleteArmedUntil;
+
+    // 琴鍵游標。清單不留著，每次按鍵重新收一次 —— 見下面「用琴鍵操作這扇窗」。
+    private static readonly List<Selectable> focusBuffer = new List<Selectable>(64);
+    private static readonly Vector3[] cornerBuffer = new Vector3[4];
+    private readonly List<Selectable> focusOrder = new List<Selectable>(64);
+    private Selectable focused;
+    private Selectable focusBeforePopup;
+    private RectTransform focusFrame;
 
     public static void Attach(SongSelectionManager manager, GameObject selectionPanel)
     {
@@ -140,6 +154,8 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
         difficultyManagementGroup.SetActive(false);
         categoryGroup = AddGroup(window.transform, "CategoryManagement");
         BuildCategoryForm(categoryGroup.transform);
+        linkGroup = AddGroup(window.transform, "LinkedLibraries");
+        BuildLinkForm(linkGroup.transform);
 
         statusLabel = AddLabel(window.transform, string.Empty,
             0.045f, 0.015f, 0.955f, 0.115f, 15f, TextAlignmentOptions.TopLeft);
@@ -298,10 +314,173 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
             0.10f, 0.18f, 0.90f, 0.28f, 16f, TextAlignmentOptions.Center);
     }
 
+    /// <summary>
+    /// 連結外部曲庫那一頁。
+    /// </summary>
+    /// <remarks>
+    /// 這一頁和另外四頁的差別是它**不產生任何檔案**：連結只是把一個路徑記進
+    /// <c>links.json</c>，曲子留在原處。所以頁面上不給「分類」「名稱」這些欄位 ——
+    /// 那些是那個曲庫自己的事，這裡改不了也不該改。
+    ///
+    /// 清單裡每一行都印出實際路徑和找到幾首。印路徑是刻意的：同名的資料夾可以放在
+    /// 兩顆硬碟上，只印名字的話沒辦法分辨哪一個失效了。
+    /// </remarks>
+    private void BuildLinkForm(Transform parent)
+    {
+        AddLabel(parent, T("連結只是指向那個資料夾，不會複製任何檔案。那邊的曲子可以直接玩，"
+                + "但不能從這裡修改或刪除。",
+                "链接只是指向那个文件夹，不会复制任何文件。那边的曲子可以直接玩，"
+                + "但不能从这里修改或删除。",
+                "A link points at the folder; nothing is copied. Linked songs play as usual "
+                + "but cannot be edited or deleted here."),
+            0.045f, 0.86f, 0.955f, 0.975f, 16f, TextAlignmentOptions.TopLeft);
+
+        linkPathInput = AddPathRow(parent, T("曲庫資料夾", "曲库文件夹", "Library Folder"),
+            0.80f, out Button browseButton);
+        browseButton.onClick.AddListener(PickLibraryFolder);
+
+        AddButton(parent, T("連結這個曲庫", "链接这个曲库", "Link Library"),
+            0.22f, 0.655f, 0.52f, 0.73f, LinkChosenLibrary);
+        AddButton(parent, T("重新整理", "刷新", "Refresh"),
+            0.54f, 0.655f, 0.75f, 0.73f, RefreshLinkedLibraries);
+        AddButton(parent, T("開啟曲庫資料夾", "打开曲库文件夹", "Open Library Folder"),
+            0.77f, 0.655f, 0.955f, 0.73f, OpenLibraryFolder);
+
+        AddLabel(parent, T("已連結的曲庫", "已链接的曲库", "Linked libraries"),
+            0.045f, 0.555f, 0.40f, 0.625f, 18f, TextAlignmentOptions.MidlineLeft);
+
+        // 把本機曲庫的實際位置印出來：「外部」是相對它而言的，而這一頁上最常見的
+        // 誤選就是選到它自己（或它的上一層）。看得到路徑，那個錯就不會發生第二次。
+        TextMeshProUGUI own = AddLabel(parent,
+            T("本機曲庫：", "本机曲库：", "This library: ") + ExternalSongLibrary.RootPath,
+            0.41f, 0.555f, 0.955f, 0.625f, 14f, TextAlignmentOptions.MidlineRight);
+        own.textWrappingMode = TextWrappingModes.NoWrap;
+        own.overflowMode = TextOverflowModes.Ellipsis;
+        own.color = new Color(0.80f, 0.72f, 0.58f, 0.85f);
+
+        var listObject = new GameObject("LinkList", typeof(RectTransform));
+        listObject.layer = parent.gameObject.layer;
+        linkListRoot = listObject.GetComponent<RectTransform>();
+        SetRect(linkListRoot, parent, 0.045f, 0.02f, 0.955f, 0.55f);
+    }
+
+    /// <summary>重畫連結清單。每次開窗、每次連結或解除之後都要叫。</summary>
+    /// <remarks>
+    /// 整排重建而不是就地更新：行數會變，而每一行上面那顆「解除連結」綁的是**那一個
+    /// 路徑**。留著舊的按鈕去改它的文字，遲早會出現按下去解除到別一個的狀況。
+    /// </remarks>
+    private void RefreshLinkList()
+    {
+        if (linkListRoot == null) return;
+        for (int i = linkListRoot.childCount - 1; i >= 0; i--)
+        {
+            GameObject child = linkListRoot.GetChild(i).gameObject;
+            // 先關掉再丟。Destroy 要到這一幀結束才生效，而琴鍵的游標收的是「當下
+            // 看得見又按得動的」—— 不先關掉的話，剛被丟掉的那一行還會被收進去，
+            // 游標框就停在一個下一幀就不存在的位置上。
+            child.SetActive(false);
+            Destroy(child);
+        }
+
+        List<ExternalSongLibrary.LinkedLibrary> links =
+            ExternalSongLibrary.GetLinkedLibraryStatus();
+        if (links.Count == 0)
+        {
+            AddLabel(linkListRoot, T("還沒有連結任何曲庫。", "还没有链接任何曲库。",
+                    "No libraries are linked yet."),
+                0f, 0.84f, 1f, 1f, 16f, TextAlignmentOptions.MidlineLeft);
+            return;
+        }
+
+        // 一頁最多六行。再多就該用捲動的清單，而那是另一件事 —— 真的連到第七個
+        // 曲庫的人，先看得到前六個加一行「還有幾個」比看到被切掉的半行好。
+        const int maxRows = 6;
+        int shown = Mathf.Min(links.Count, maxRows);
+        float rowHeight = 1f / maxRows;
+        for (int i = 0; i < shown; i++)
+        {
+            ExternalSongLibrary.LinkedLibrary link = links[i];
+            float top = 1f - i * rowHeight;
+            float bottom = top - rowHeight * 0.86f;
+            string count = link.exists
+                ? Localize.SF("{0} 首", link.songCount)
+                : T("找不到", "找不到", "missing");
+            TextMeshProUGUI label = AddLabel(linkListRoot, link.path + "　(" + count + ")",
+                0f, bottom, 0.76f, top, 15f, TextAlignmentOptions.MidlineLeft);
+            label.textWrappingMode = TextWrappingModes.NoWrap;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            // 找不到的那一行印成警示色，但**留在清單上** —— 外接硬碟插回來就會自己好，
+            // 自動移除等於替玩家決定那個曲庫不要了。
+            if (!link.exists) label.color = new Color(1f, 0.72f, 0.45f);
+
+            string path = link.path;
+            AddButton(linkListRoot, T("解除連結", "解除链接", "Unlink"),
+                0.78f, bottom, 1f, top, () => UnlinkLibrary(path));
+        }
+
+        if (links.Count > shown)
+        {
+            AddLabel(linkListRoot, Localize.SF("…另外還有 {0} 個連結。", links.Count - shown),
+                0f, 0f, 1f, rowHeight * 0.86f, 15f, TextAlignmentOptions.MidlineLeft);
+        }
+    }
+
+    private void PickLibraryFolder()
+    {
+#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+        string path = WindowsFolderPicker.TryPick(
+            T("選擇要連結的曲庫資料夾", "选择要链接的曲库文件夹", "Choose a library folder"));
+        if (!string.IsNullOrEmpty(path)) linkPathInput.text = path;
+        else SetStatus(T("沒有選擇資料夾。也可以直接把完整路徑貼進上面那一欄。",
+            "没有选择文件夹。也可以直接把完整路径粘贴到上面那一栏。",
+            "No folder chosen. You can also paste the full path above."));
+#else
+        SetStatus(T("此平台請直接貼上完整資料夾路徑。", "此平台请直接粘贴完整文件夹路径。",
+            "Paste the full folder path on this platform."));
+#endif
+    }
+
+    private void LinkChosenLibrary()
+    {
+        if (!ExternalSongLibrary.LinkLibrary(linkPathInput?.text, out string message))
+        {
+            SetStatus(message, false);
+            return;
+        }
+        linkPathInput.text = string.Empty;
+        RefreshLinkList();
+        selection.RefreshSongLibrary();
+        SetStatus(message + "\n" + T("選歌畫面已經重新整理。", "选歌画面已经刷新。",
+            "Song selection was refreshed."), true);
+    }
+
+    private void UnlinkLibrary(string path)
+    {
+        if (!ExternalSongLibrary.UnlinkLibrary(path, out string message))
+        {
+            SetStatus(message, false);
+            return;
+        }
+        RefreshLinkList();
+        selection.RefreshSongLibrary();
+        SetStatus(message, true);
+        FocusFirst();
+    }
+
+    /// <summary>重掃一次：外接硬碟插回來、或那邊剛加了幾首。</summary>
+    private void RefreshLinkedLibraries()
+    {
+        RefreshLinkList();
+        selection.RefreshSongLibrary();
+        SetStatus(T("已重新掃描連結的曲庫並重整選歌畫面。", "已重新扫描链接的曲库并刷新选歌画面。",
+            "Linked libraries were rescanned and song selection refreshed."), true);
+    }
+
     private void OpenWindowAt(Transform parent)
     {
         if (window == null || parent == null) return;
         window.transform.SetParent(parent, false);
+        ReserveRoomForKeyBar();
         ApplyManagementMode();
         window.SetActive(true);
         window.transform.SetAsLastSibling();
@@ -320,7 +499,20 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
                 "ALL 会自动汇总全部曲目，不能创建或指派；一般曲目默认使用 Other。",
                 "ALL is generated automatically and cannot be assigned. Songs default to Other."));
         }
-        else LoadSelected();
+        else if (managementMode == ManagementMode.LinkLibrary)
+        {
+            RefreshLinkList();
+            SetStatus(T("選一個底下放著曲目資料夾（各有 register.json）的資料夾。那個曲庫自己的"
+                + " library.json 會被拿來分類。",
+                "选一个底下放着曲目文件夹（各有 register.json）的文件夹。那个曲库自己的"
+                + " library.json 会被拿来分类。",
+                "Choose a folder whose subfolders each contain a register.json. "
+                + "That library's own library.json supplies the categories."));
+        }
+        else if (managementMode != ManagementMode.LinkLibrary) LoadSelected();
+
+        // 開窗就讓游標停在第一顆上。用琴的人要先看得到游標在哪裡，才知道自己在哪一層。
+        FocusFirst();
     }
 
     private void ApplyManagementMode()
@@ -331,6 +523,7 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
         addGroup.SetActive(add);
         selectionGroup.SetActive(edit || delete);
         categoryGroup.SetActive(managementMode == ManagementMode.CreateCategory);
+        if (linkGroup != null) linkGroup.SetActive(managementMode == ManagementMode.LinkLibrary);
         if (saveButton != null) saveButton.gameObject.SetActive(edit);
         if (deleteButton != null) deleteButton.gameObject.SetActive(delete);
         if (manageDifficultyButton != null) manageDifficultyButton.gameObject.SetActive(edit);
@@ -356,6 +549,9 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
                 break;
             case ManagementMode.CreateCategory:
                 windowTitle.text = T("建立分類", "创建分类", "Create Category");
+                break;
+            case ManagementMode.LinkLibrary:
+                windowTitle.text = T("連結外部曲庫", "链接外部曲库", "Link External Library");
                 break;
             default:
                 windowTitle.text = T("新增曲目", "新增曲目", "Add Song");
@@ -462,12 +658,16 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
         difficultyManagementGroup.SetActive(true);
         difficultyManagementGroup.transform.SetAsLastSibling();
         BeginEditDifficulty();
+        // 換了一層。「管理難度」那顆還活著、只是被蓋住了，游標留在上面的話框會停在
+        // 一個看不見的地方。
+        if (focused != null) FocusFirst();
     }
 
     private void CloseDifficultyManagement()
     {
         if (difficultyManagementGroup != null) difficultyManagementGroup.SetActive(false);
         SetSongDetailsVisible(true);
+        if (focused != null) FocusFirst();
     }
 
     private void SetSongDetailsVisible(bool visible)
@@ -765,7 +965,11 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
 #endif
     }
 
-    private void CloseWindow() => window.SetActive(false);
+    private void CloseWindow()
+    {
+        SetFocus(null);
+        window.SetActive(false);
+    }
 
     private void SetStatus(string text, bool success = false)
     {
@@ -788,6 +992,334 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
     // 因為這個檔案裡有幾十個呼叫點。
     private static string T(string traditional, string simplified, string english)
         => Localize.T(traditional, simplified, english);
+
+    // ===================== 用琴鍵操作這扇窗 =====================
+    //
+    // 這扇窗原本只認滑鼠。它是從設定頁叫出來的，而設定頁自己在琴鍵下是活的
+    // （<c>SettingsOpen</c> 看的是「設定面板還開著沒有」），所以窗開著的時候，琴鍵
+    // 移動的是**背後那張設定清單**：窗上看起來一點反應都沒有，實際上在改別的東西。
+    //
+    // 游標不自己留一份控制項清單，每次按鍵都去窗裡重新收一次。這扇窗有好幾層會互相
+    // 蓋掉（難度管理蓋在曲目那一層上面、分類下拉選單展開時會長出一排選項按鈕），寫死
+    // 的清單每多一層就要同步一次，而且錯了只表現成「某一顆按不到」。收的是**當下看得見
+    // 又按得動的** Selectable，所以下拉選單一展開，那排選項自動變成走訪得到的格子，
+    // 不必為它寫特例。
+
+    /// <summary>游標現在停在哪一種控制項上。區域條靠它決定中間那兩塊鍵要印什麼。</summary>
+    public enum FocusKind
+    {
+        None,
+        Button,
+
+        /// <summary>文字欄：用琴打不出字，按下去是把它叫起來讓電腦鍵盤接手。</summary>
+        Text,
+
+        /// <summary>那一欄真的在收字了。這時候字母鍵全部歸它，條子要說怎麼出來。</summary>
+        Typing,
+
+        /// <summary>數字欄（難度等級）：中間兩塊鍵就是減一、加一。</summary>
+        Number
+    }
+
+    /// <summary>窗開著嗎。開著的時候琴鍵全部歸它，不能漏到背後的設定清單。</summary>
+    public static bool KeyboardReady =>
+        activeInstance != null && activeInstance.window != null &&
+        activeInstance.window.activeInHierarchy;
+
+    public static FocusKind CurrentFocusKind =>
+        KeyboardReady ? KindOf(activeInstance.focused) : FocusKind.None;
+
+    public static void StepFocus(int delta)
+    {
+        if (KeyboardReady) activeInstance.MoveFocus(delta);
+    }
+
+    public static void ActivateFocus(int direction)
+    {
+        if (KeyboardReady) activeInstance.ActivateFocused(direction);
+    }
+
+    /// <summary>返回：一次退一層，退到底才關窗。</summary>
+    public static void CloseFromKeyboard()
+    {
+        if (KeyboardReady) activeInstance.BackOneLayer();
+    }
+
+    private static FocusKind KindOf(Selectable item)
+    {
+        if (item == null) return FocusKind.None;
+        var field = item as TMP_InputField;
+        if (field == null) return FocusKind.Button;
+        if (field.contentType == TMP_InputField.ContentType.IntegerNumber) return FocusKind.Number;
+        // 在收字的時候字母鍵是那一欄的，不是區域鍵的（PollComputerKeyboard 整個讓開）。
+        return field.isFocused ? FocusKind.Typing : FocusKind.Text;
+    }
+
+    /// <summary>收齊當下看得見、按得動的控制項，照「一列一列、列內從左到右」排好。</summary>
+    /// <remarks>
+    /// 這裡照螢幕幾何排是可以的，因為這扇窗是單欄的（設定頁不行，它是兩欄的，照幾何
+    /// 走會在欄與欄之間跳）。同一列上常常有好幾顆（路徑欄 ＋ 選擇…；分類 ＋ 驗證 ＋
+    /// 匯入），所以先用一個容差把同一列的分成一組，再在組內從左往右。容差取窗高的
+    /// 2.5%：比列距小得多，又比同一列裡的高低差大。
+    /// </remarks>
+    private void CollectFocusables()
+    {
+        focusOrder.Clear();
+        if (window == null || !window.activeInHierarchy) return;
+        focusBuffer.Clear();
+        window.transform.GetComponentsInChildren(false, focusBuffer);
+        for (int i = 0; i < focusBuffer.Count; i++)
+        {
+            Selectable item = focusBuffer[i];
+            if (item == null || !item.IsInteractable()) continue;
+            var rect = item.transform as RectTransform;
+            if (rect == null || rect.rect.width <= 1f || rect.rect.height <= 1f) continue;
+            focusOrder.Add(item);
+        }
+
+        float tolerance = WindowWorldHeight() * 0.025f;
+        focusOrder.Sort((a, b) =>
+            CompareRowThenColumn(a.transform.position, b.transform.position, tolerance));
+    }
+
+    /// <summary>排序鍵：先分列（Y 由高到低），同一列再由左到右。</summary>
+    /// <remarks>
+    /// Y **先量化成「第幾列」再比**，不是直接比大小。寫成 `Mathf.Abs(a.y - b.y) > 容差`
+    /// 的話這個比較子**不遞移**（a≈b、b≈c，但 a 和 c 差得開），而 `List.Sort` 偵測到
+    /// 不一致會丟 `InvalidOperationException` —— 那會變成按一下琴鍵就炸一次，而且炸在
+    /// 一個和「排序」看起來毫無關係的地方。量化成整數就是一個真正的鍵，自動遞移。
+    /// </remarks>
+    internal static int CompareRowThenColumn(Vector3 a, Vector3 b, float tolerance)
+    {
+        float step = Mathf.Max(0.0001f, tolerance);
+        int rowA = Mathf.RoundToInt(a.y / step);
+        int rowB = Mathf.RoundToInt(b.y / step);
+        if (rowA != rowB) return rowB.CompareTo(rowA);
+        return a.x.CompareTo(b.x);
+    }
+
+    private float WindowWorldHeight()
+    {
+        var rect = window != null ? window.transform as RectTransform : null;
+        if (rect == null) return 1f;
+        rect.GetWorldCorners(cornerBuffer);
+        return Mathf.Max(0.0001f, cornerBuffer[1].y - cornerBuffer[0].y);
+    }
+
+    /// <summary>游標往下（+1）或往上（-1）移一格。</summary>
+    private void MoveFocus(int delta)
+    {
+        CollectFocusables();
+        if (focusOrder.Count == 0)
+        {
+            SetFocus(null);
+            return;
+        }
+
+        int at = focused != null ? focusOrder.IndexOf(focused) : -1;
+        // 還沒有游標時停在第一顆（往上則是最後一顆）：第一次按下應該停在開頭，不是
+        // 從開頭再走一步。和設定頁的游標同一套，繞回也一樣。
+        at = at < 0
+            ? (delta > 0 ? 0 : focusOrder.Count - 1)
+            : ((at + delta) % focusOrder.Count + focusOrder.Count) % focusOrder.Count;
+        SetFocus(focusOrder[at]);
+    }
+
+    private void FocusFirst()
+    {
+        CollectFocusables();
+        SetFocus(focusOrder.Count > 0 ? focusOrder[0] : null);
+    }
+
+    private void SetFocus(Selectable item)
+    {
+        // 離開一個正在輸入的欄位就把它收掉，不然畫面上會有兩個地方同時亮著，而字
+        // 進的是舊的那一個。
+        var leaving = focused as TMP_InputField;
+        if (leaving != null && focused != item) leaving.DeactivateInputField();
+
+        focused = item;
+        // 記住「進下拉選單之前停在哪」。選完一個選項那排按鈕就整排消失，游標得有地方
+        // 可以回去。
+        if (item != null && !IsInsidePopup(item)) focusBeforePopup = item;
+        if (item == null)
+        {
+            if (focusFrame != null) focusFrame.gameObject.SetActive(false);
+            return;
+        }
+
+        EnsureFocusFrame();
+        focusFrame.gameObject.SetActive(true);
+        focusFrame.SetAsLastSibling();
+        MoveFrameTo(item.transform as RectTransform);
+    }
+
+    /// <summary>中間那兩塊鍵：按下按鈕，或改這一欄的值。</summary>
+    /// <remarks>
+    /// 文字欄用琴打不出字（這扇窗要的是檔案路徑、曲名、分類名），所以按下去是把那
+    /// 一欄叫起來，讓電腦鍵盤接手。數字欄（難度等級）兩塊鍵直接加一減一 —— 那是這扇
+    /// 窗上唯一光用琴就填得完的欄位。
+    /// </remarks>
+    private void ActivateFocused(int direction)
+    {
+        if (focused == null)
+        {
+            MoveFocus(1);
+            return;
+        }
+
+        var field = focused as TMP_InputField;
+        if (field != null)
+        {
+            if (field.contentType == TMP_InputField.ContentType.IntegerNumber)
+            {
+                int.TryParse(field.text, out int value);
+                field.text = Mathf.Clamp(value + (direction >= 0 ? 1 : -1), 1, 99).ToString();
+                return;
+            }
+
+            field.Select();
+            field.ActivateInputField();
+            return;
+        }
+
+        var button = focused as Button;
+        if (button == null || !button.IsInteractable()) return;
+        button.onClick.Invoke();
+
+        // 按下去之後版面可能整個換一層（管理難度、下拉選單展開、關窗），所以重新收
+        // 一次：游標指著一顆已經不在的東西，框就會留在上一層的位置上。
+        if (!KeyboardReady)
+        {
+            focused = null;
+            return;
+        }
+        CollectFocusables();
+        if (focused != null && focusOrder.IndexOf(focused) >= 0)
+        {
+            MoveFrameTo(focused.transform as RectTransform);
+        }
+        else if (focusBeforePopup != null && focusOrder.IndexOf(focusBeforePopup) >= 0)
+        {
+            // 剛剛那顆是下拉選單裡的選項，選完整排就收起來了：回到那顆下拉選單上，
+            // 不是跳回整扇窗的第一顆。
+            SetFocus(focusBeforePopup);
+        }
+        else
+        {
+            FocusFirst();
+        }
+    }
+
+    /// <summary>這顆是下拉選單展開後長出來的選項嗎。</summary>
+    /// <remarks>選單那個物件叫 CategoryOptions —— SetSongDetailsVisible 也靠同一個名字認它。</remarks>
+    private static bool IsInsidePopup(Selectable item)
+    {
+        Transform parent = item != null ? item.transform.parent : null;
+        return parent != null && parent.name == "CategoryOptions";
+    }
+
+    /// <summary>返回：下拉選單 → 難度管理 → 關窗。進得去的每一層都要出得來。</summary>
+    private void BackOneLayer()
+    {
+        if (ClosePopups())
+        {
+            FocusFirst();
+            return;
+        }
+        if (difficultyManagementGroup != null && difficultyManagementGroup.activeSelf)
+        {
+            CloseDifficultyManagement();
+            return;
+        }
+        CloseWindow();
+    }
+
+    private bool ClosePopups()
+    {
+        bool closed = false;
+        if (addCategoryDropdown != null && addCategoryDropdown.ClosePopup()) closed = true;
+        if (editCategoryDropdown != null && editCategoryDropdown.ClosePopup()) closed = true;
+        if (difficultyDropdown != null && difficultyDropdown.ClosePopup()) closed = true;
+        return closed;
+    }
+
+    /// <summary>游標是一圈金色細框 ＋ 左緣一條粗線，畫在控制項上面。</summary>
+    /// <remarks>
+    /// 設定頁的游標是「淡金底 ＋ 左緣實心線」，但這扇窗上每一顆控制項都有自己的底色
+    /// （按鈕深褐、輸入欄米白），墊在底下的淡金完全看不到，所以改成畫在上面的一圈框。
+    /// 左緣那條照設定頁加粗：只有細框的話，在一排同樣大小的按鈕之間要盯著找。
+    ///
+    /// 只有一個框、搬到目前那一顆上面。每顆各掛一個就得跟著這扇窗的每一次重建同步
+    /// （換語言時整扇窗是 Destroy 再 Build 的）。
+    /// </remarks>
+    private void EnsureFocusFrame()
+    {
+        if (focusFrame != null) return;
+        var host = new GameObject("KeyFocusFrame", typeof(RectTransform));
+        host.layer = window.layer;
+        focusFrame = host.GetComponent<RectTransform>();
+        focusFrame.SetParent(window.transform, false);
+
+        Color gold = ClassicalBookUITheme.Gold;
+        AddFrameEdge("Top", new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0.5f, 1f),
+            new Vector2(0f, 2f), gold);
+        AddFrameEdge("Bottom", new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0.5f, 0f),
+            new Vector2(0f, 2f), gold);
+        AddFrameEdge("Left", new Vector2(0f, 0f), new Vector2(0f, 1f), new Vector2(0f, 0.5f),
+            new Vector2(5f, 0f), gold);
+        AddFrameEdge("Right", new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(1f, 0.5f),
+            new Vector2(2f, 0f), gold);
+    }
+
+    private void AddFrameEdge(string name, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot,
+        Vector2 size, Color colour)
+    {
+        var edge = new GameObject(name, typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+        edge.layer = window.layer;
+        var rect = edge.GetComponent<RectTransform>();
+        rect.SetParent(focusFrame, false);
+        rect.anchorMin = anchorMin;
+        rect.anchorMax = anchorMax;
+        rect.pivot = pivot;
+        rect.anchoredPosition = Vector2.zero;
+        rect.sizeDelta = size;
+        Image image = edge.GetComponent<Image>();
+        image.color = colour;
+        // 框不能擋住滑鼠：兩種輸入看的是同一扇窗，不是兩套。
+        image.raycastTarget = false;
+    }
+
+    private void MoveFrameTo(RectTransform target)
+    {
+        if (target == null || focusFrame == null) return;
+        var host = focusFrame.parent as RectTransform;
+        if (host == null) return;
+
+        target.GetWorldCorners(cornerBuffer);
+        Vector2 min = host.InverseTransformPoint(cornerBuffer[0]);
+        Vector2 max = host.InverseTransformPoint(cornerBuffer[2]);
+        const float pad = 4f;
+        focusFrame.anchorMin = focusFrame.anchorMax = new Vector2(0.5f, 0.5f);
+        focusFrame.pivot = new Vector2(0.5f, 0.5f);
+        focusFrame.anchoredPosition = (min + max) * 0.5f;
+        focusFrame.sizeDelta = new Vector2(max.x - min.x + pad * 2f, max.y - min.y + pad * 2f);
+    }
+
+    /// <summary>把窗底抬高，讓出畫面最下面那條按鍵說明。</summary>
+    /// <remarks>
+    /// <see cref="KeyZoneBar"/> 自己一個覆蓋層畫布，不會推開任何東西，而這扇窗的狀態列
+    /// 就貼在窗底 —— 驗證和匯入失敗的訊息常常好幾行，不讓位的話下半截在條子後面。
+    /// 兩邊的參考解析度不一定一樣，所以換算走螢幕像素，不是直接拿 92 來用。
+    /// </remarks>
+    private void ReserveRoomForKeyBar()
+    {
+        var rect = window != null ? window.transform as RectTransform : null;
+        if (rect == null) return;
+        Canvas canvas = window.GetComponentInParent<Canvas>();
+        float scale = canvas != null && canvas.scaleFactor > 0.0001f ? canvas.scaleFactor : 1f;
+        rect.offsetMin = new Vector2(0f, KeyZoneBar.ReservedScreenPixels / scale + 10f);
+    }
 
     private static GameObject AddGroup(Transform parent, string name)
     {
@@ -1010,6 +1542,14 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
             if (popup.activeSelf) popup.transform.SetAsLastSibling();
         }
 
+        /// <summary>收起展開中的選單，回傳「它本來是開著的」。返回鍵要一層一層退。</summary>
+        public bool ClosePopup()
+        {
+            if (popup == null || !popup.activeSelf) return false;
+            popup.SetActive(false);
+            return true;
+        }
+
         private void RebuildPopup()
         {
             if (popup != null)
@@ -1069,6 +1609,82 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
     }
 
 #if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+    /// <summary>
+    /// 原生的選資料夾對話框。
+    /// </summary>
+    /// <remarks>
+    /// 不能用 <see cref="WindowsFilePicker"/>：<c>GetOpenFileName</c> 選的是檔案，沒有
+    /// 選資料夾的模式。這裡走的是 shell 的 <c>SHBrowseForFolder</c>，它的對話框樣式
+    /// 比較舊，但不必宣告一整套 COM 介面，而且 BIF_EDITBOX 讓人可以直接把路徑貼進去。
+    ///
+    /// 失敗（含玩家按取消）回傳 null。連結那一頁的路徑欄本來就能手動貼，所以對話框
+    /// 叫不出來不會讓這個功能不能用。
+    /// </remarks>
+    internal static class WindowsFolderPicker
+    {
+        private const int MaxPath = 260;
+        private const uint ReturnOnlyFileSystemDirectories = 0x0001;
+        private const uint UseNewDialogStyle = 0x0040;
+        private const uint ShowEditBox = 0x0010;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct BrowseInfo
+        {
+            public IntPtr owner;
+            public IntPtr root;
+            public IntPtr displayName;
+            [MarshalAs(UnmanagedType.LPWStr)] public string title;
+            public uint flags;
+            public IntPtr callback;
+            public IntPtr parameter;
+            public int image;
+        }
+
+        [DllImport("shell32.dll", EntryPoint = "SHBrowseForFolderW", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SHBrowseForFolder(ref BrowseInfo info);
+
+        [DllImport("shell32.dll", EntryPoint = "SHGetPathFromIDListW", CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SHGetPathFromIDList(IntPtr list, IntPtr path);
+
+        [DllImport("ole32.dll")]
+        private static extern void CoTaskMemFree(IntPtr pointer);
+
+        public static string TryPick(string title)
+        {
+            IntPtr nameBuffer = IntPtr.Zero;
+            IntPtr pathBuffer = IntPtr.Zero;
+            IntPtr list = IntPtr.Zero;
+            try
+            {
+                nameBuffer = Marshal.AllocHGlobal(MaxPath * sizeof(char));
+                pathBuffer = Marshal.AllocHGlobal(MaxPath * sizeof(char));
+                var info = new BrowseInfo
+                {
+                    displayName = nameBuffer,
+                    title = title,
+                    flags = ReturnOnlyFileSystemDirectories | UseNewDialogStyle | ShowEditBox
+                };
+                list = SHBrowseForFolder(ref info);
+                if (list == IntPtr.Zero) return null;
+                return SHGetPathFromIDList(list, pathBuffer)
+                    ? Marshal.PtrToStringUni(pathBuffer)
+                    : null;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[RuntimeSongLibraryPanel] Folder picker failed: " + ex.Message);
+                return null;
+            }
+            finally
+            {
+                if (list != IntPtr.Zero) CoTaskMemFree(list);
+                if (pathBuffer != IntPtr.Zero) Marshal.FreeHGlobal(pathBuffer);
+                if (nameBuffer != IntPtr.Zero) Marshal.FreeHGlobal(nameBuffer);
+            }
+        }
+    }
+
     /// <summary>原生的開檔對話框。玩家頭像那邊也用同一個，不要再寫一份 P/Invoke。</summary>
     internal static class WindowsFilePicker
     {

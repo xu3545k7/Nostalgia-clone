@@ -23,6 +23,15 @@ internal sealed class PlayerProfileCard : MonoBehaviour
 
     private static PlayerProfileCard instance;
 
+    /// <summary>
+    /// 這張卡在畫面上。
+    /// </summary>
+    /// <remarks>
+    /// 給 <c>SelectionKeyControl</c> 用：它是直接去問 <c>Keyboard.current</c> 的，
+    /// 所以打名字的字母會同時被當成鍵道按下去。卡片本身的黑幕只擋得住滑鼠。
+    /// </remarks>
+    internal static bool IsOpen => instance != null;
+
     private CanvasGroup group;
     private TMP_InputField field;
     private TextMeshProUGUI monogram;

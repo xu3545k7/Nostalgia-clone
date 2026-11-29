@@ -329,9 +329,28 @@ public class SongSelectionManager : MonoBehaviour
     /// 設定預覽正在跑，以及任何蓋在上面的全畫面覆蓋層 —— 譜面檢視器和樂譜書
     /// 開著的時候滾輪會被擋（見 Update 開頭那一排），鍵盤沒有理由例外。
     /// </remarks>
-    public bool AcceptsKeyboardNavigation =>
+    public bool AcceptsKeyboardNavigation => KeyboardSurfaceReady && !carouselTransitioning;
+
+    /// <summary>
+    /// 能不能用鍵盤**捲動**。和 <see cref="AcceptsKeyboardNavigation"/> 只差一件事：
+    /// 轉盤正在轉不算擋。
+    /// </summary>
+    /// <remarks>
+    /// 滾輪本來就是這樣：<c>HandleCarouselWheel</c> 把轉動中的刻度累進到吸附目標
+    /// （<c>CarouselScroller.Nudge</c> 的 <c>maxQueuedSteps</c> 就是為此而存在），
+    /// 所以滾輪可以一直轉。鍵盤走同一個 <c>NudgeCarousel</c>，卻被 transitioning
+    /// 擋在外面 —— 結果是**刷鍵只走一格、按住也只走一格**：第一下讓轉盤開始轉，
+    /// 之後整串音全部被丟掉。這就是「用琴刷過去沒反應」的真正原因。
+    ///
+    /// 決定與切模式仍然要等轉盤停下來（那兩個會開新畫面，而且是不可逆的），
+    /// 所以這條只放行捲動。
+    /// </remarks>
+    public bool AcceptsKeyboardScroll => KeyboardSurfaceReady;
+
+    /// <summary>上面兩條共用的部分：這個畫面在前面、沒有別的東西蓋著。</summary>
+    private bool KeyboardSurfaceReady =>
         carouselInitialized && selectionPanel != null && selectionPanel.activeInHierarchy &&
-        !difficultyLaunchInProgress && !carouselTransitioning && !settingsGameplayPreviewRunning &&
+        !difficultyLaunchInProgress && !settingsGameplayPreviewRunning &&
         !(ChartOverviewViewer.Instance != null && ChartOverviewViewer.Instance.IsOpen) &&
         !SongScoreBookOverlay.IsOpen && !SyllabusBookOverlay.IsOpen &&
         !RatingDetailOverlay.IsOpen && !MidiSweepCalibrationOverlay.IsOpen;
@@ -558,15 +577,20 @@ public class SongSelectionManager : MonoBehaviour
         if (SyllabusCourses.NeedsDraft(this))
             StartCoroutine(SyllabusCourses.DraftRoutine(this, null));
 
-        // 第一次開遊戲先請他報上名來。
+        // 第一次開遊戲：先選語言，再請他報上名來。
         //
-        // 畫面上開始有「演奏者資料」「你的評分」「上次挑戰」之後，那個「你」必須
-        // 有名字 —— 一塊寫著「演奏者」的銘牌和一塊空白的銘牌一樣沒有份量。名字只
-        // 留在這台電腦上，和成績、評分同一個位置（見 PlayerProfile）。
-        PlayerProfileCard.ShowIfNew(() =>
-        {
-            if (rail != null) rail.RefreshRecord();
-        });
+        // 語言在前面，因為報上名來那張卡自己是用某一種語言寫的 —— 看不懂的人只會
+        // 看到一句看不懂的話加一個輸入框。選完語言才問名字，那張卡就是用他剛挑的
+        // 語言建起來的。
+        //
+        // 名字則是因為畫面上開始有「演奏者資料」「你的評分」「上次挑戰」之後，那個
+        // 「你」必須有名字 —— 一塊寫著「演奏者」的銘牌和一塊空白的銘牌一樣沒有份量。
+        // 名字只留在這台電腦上，和成績、評分同一個位置（見 PlayerProfile）。
+        LanguageChoiceCard.ShowIfFirstRun(() =>
+            PlayerProfileCard.ShowIfNew(() =>
+            {
+                if (rail != null) rail.RefreshRecord();
+            }));
     }
 
     private void ApplyClassicalBookTheme()

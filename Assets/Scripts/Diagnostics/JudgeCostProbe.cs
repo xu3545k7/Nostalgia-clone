@@ -28,7 +28,10 @@ public static class JudgeCostProbe
     // ── 單一按鍵的分段 ──────────────────────────────────────────────────
     // max 只說「有一下很慢」，不說慢在哪。慢的那一下把各段花的時間記下來，
     // 跟著每秒的報告印一行 [JudgeCost slow]，下一次就知道該修哪一段。
-    private const double SlowPressMs = 4.0;
+    // 4ms 從來沒被踩到過，所以分段報告一次都沒印過 —— 而 144Hz 下一格只有 6.9ms，
+    // 按一下花到 1ms 已經是一個和弦就吃掉半格。門檻設在這裡，慢的那一下才說得
+    // 出它慢在哪一段。
+    private const double SlowPressMs = 1.0;
     private const int MaxMarks = 12;
     private static readonly string[] markNames = new string[MaxMarks];
     private static readonly long[] markTicks = new long[MaxMarks];

@@ -426,6 +426,9 @@ public partial class SimpleCarouselSettings
         SettingDiagramGraphic.Motif.Glow,        // 62 光暈
         SettingDiagramGraphic.Motif.Piano,       // 63 鋼琴發聲數
         SettingDiagramGraphic.Motif.Burst,       // 64 誤觸提示高度
+        SettingDiagramGraphic.Motif.Books,       // 65 連結外部曲庫
+        SettingDiagramGraphic.Motif.Piano,       // 66 鋼琴空間感
+        SettingDiagramGraphic.Motif.Pedal,       // 67 琴弦共鳴（踏板下才有）
     };
 
     /// <summary>
@@ -695,12 +698,15 @@ public partial class SimpleCarouselSettings
     private void ApplyTileMode(bool animate)
     {
         bool detail = openCategory.HasValue && screenMode == ScreenMode.Page;
-        bool wantTiles = detail && tileMode;
-        bool wantList = detail && !tileMode;
+        // 用琴打開的話這一層換成轉盤，方塊和清單都不出場（見 ReelShowing）。
+        bool wantReel = detail && ReelShowing;
+        bool wantTiles = detail && !wantReel && tileMode;
+        bool wantList = detail && !wantReel && !tileMode;
 
         if (settingsTileHost != null) settingsTileHost.SetActive(wantTiles);
         if (settingsListHost != null) settingsListHost.SetActive(wantList);
-        if (!detail) CloseTile(false);
+        if (settingsReelHost != null) settingsReelHost.SetActive(wantReel);
+        if (!detail || wantReel) CloseTile(false);
 
         if (!animate) return;
         // 發牌要等格子真的被打開之後才開始 —— 建格子的時候這一層還是關著的，
@@ -708,7 +714,8 @@ public partial class SimpleCarouselSettings
         if (wantTiles && tiles.Count > 0) StartCoroutine(DealTiles());
         // 換版面是一次交接，不是兩個畫面各自淡入淡出：接手的那一份從 0 升到 1，
         // 走的那一份已經關掉了，所以只需要一條曲線。
-        CanvasGroup entering = wantTiles ? tileGroup : wantList ? listGroup : null;
+        CanvasGroup entering = wantTiles ? tileGroup : wantList ? listGroup
+            : wantReel ? reelGroup : null;
         if (entering != null)
         {
             entering.alpha = 0f;

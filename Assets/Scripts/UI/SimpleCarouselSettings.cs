@@ -237,6 +237,9 @@ public partial class SimpleCarouselSettings : MonoBehaviour
     private const int BloomQualityIndex = 62;
     private const int PianoVoicesIndex = 63;
     private const int MistouchCueHeightIndex = 64;
+    private const int LinkLibraryIndex = 65;
+    private const int PianoSpaceIndex = 66;
+    private const int PianoResonanceIndex = 67;
 
     /// <summary>
     /// 只有在判定預設是「自訂」的時候才看得到的那幾項。
@@ -761,7 +764,19 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             // 問題（「收到了嗎」和「按錯了」），所以其中一條調到剛好，完全不代表
             // 另一條也剛好。0 = 不顯示那條帶子；判定線上的紅光暈不受這一列影響。
             new SettingData { title = "Mistouch Cue Height", value = 1f, min = 0f, max = 3f,
-                step = 0.1f, unit = "x" }
+                step = 0.1f, unit = "x" },
+            // 連結一個放在別處的曲庫。**不複製檔案**，所以它不是「匯入」的另一種寫法：
+            // 曲子留在原處，只有路徑被記下來（見 ExternalSongLibrary 的連結那一段）。
+            new SettingData { title = "Link External Library", isAction = true },
+            // 鋼琴的空間感：鍵道展開的寬度加上一條共用的房間 bus。取樣是單聲道
+            // 又完全乾的，所以 0 聽起來是「所有音都從同一個點發出來、而且不在任何
+            // 房間裡」。見 PianoVoiceManager 的 PanFor / EnsureRoomBus。
+            new SettingData { title = "Piano Space", value = 0.6f, min = 0f, max = 1f,
+                step = 0.05f, unit = "%", isPercentage = true },
+            // 踏板踩著時，敲一顆音會把對得上泛音的其他弦也帶起來。0 ＝ 每顆音
+            // 都是一段各自獨立的錄音，彼此之間什麼都沒發生。
+            new SettingData { title = "String Resonance", value = 0.5f, min = 0f, max = 1f,
+                step = 0.05f, unit = "%", isPercentage = true }
         };
 
         groupMembers.Clear();
@@ -775,8 +790,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         SetGroup(SettingsCategory.Audio, SettingsGroup.Volume,
             MusicVolumeIndex, PianoVolumeIndex, HitSoundVolumeIndex, NormalizeLoudnessIndex);
         SetGroup(SettingsCategory.Audio, SettingsGroup.Piano,
-            PianoSoundModeIndex, PianoDynamicExpansionIndex, TouchAlignmentIndex,
-            PianoPerformanceSpreadIndex);
+            PianoSoundModeIndex, PianoSpaceIndex, PianoResonanceIndex,
+            PianoDynamicExpansionIndex, TouchAlignmentIndex, PianoPerformanceSpreadIndex);
         SetGroup(SettingsCategory.Audio, SettingsGroup.Pedal,
             PianoPedalSourceIndex, PianoAutoPedalIndex);
         SetGroup(SettingsCategory.Audio, SettingsGroup.Sync,
@@ -817,7 +832,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         SetGroup(SettingsCategory.Gameplay, SettingsGroup.Session,
             StartDelayIndex, DebugModeIndex);
         SetGroup(SettingsCategory.SongManagement, SettingsGroup.Library,
-            AddSongsIndex, EditSongsIndex, DeleteSongsIndex, CreateSongCategoryIndex);
+            AddSongsIndex, EditSongsIndex, DeleteSongsIndex, CreateSongCategoryIndex,
+            LinkLibraryIndex);
         // 語言擺在輸入模式前面：這裡的參數順序就是列的順序，而語言是
         // 整頁唯一一列「看不懂介面的人也讀得懂」的東西（選項印的是各語言
         // 自己的名字），所以它要是第一列。
@@ -887,9 +903,23 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         return false;
     }
 
-    public void ShowSettings()
+    /// <summary>用滑鼠按那顆鈕打開設定：照原本的版面。</summary>
+    public void ShowSettings() => ShowSettings(false);
+
+    /// <summary>
+    /// 用琴鍵（長按最高鍵）打開設定：進到某一類之後用轉盤版面。
+    /// </summary>
+    /// <remarks>
+    /// 分的是**怎麼打開的**，不是輸入模式。琴接著的人也可能只是用滑鼠按了那顆鈕，
+    /// 那一刻他的手在滑鼠上，轉盤對他只是個比較難點的版面。見
+    /// <c>SimpleCarouselSettings.Reel.cs</c>。
+    /// </remarks>
+    public void ShowSettingsFromKeys() => ShowSettings(true);
+
+    private void ShowSettings(bool fromKeys)
     {
         if (settingsPanel == null) return;
+        openedFromKeys = fromKeys;
         UiSfx.Open();
 
         // Apply saved camera values before the preview camera's first frame.
@@ -1109,6 +1139,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         settings[MusicPlaybackOffsetIndex].value = manager.MusicPlaybackOffsetMs;
         settings[PianoPreviewIndex].value = manager.EnablePianoPreview ? 1f : 0f;
         settings[PianoSoundModeIndex].value = (int)manager.CurrentPianoSoundMode;
+        settings[PianoSpaceIndex].value = manager.PianoSpace;
+        settings[PianoResonanceIndex].value = manager.PianoResonance;
         settings[PianoPedalSourceIndex].value = (int)manager.CurrentPianoPedalSource;
         settings[PianoAutoPedalIndex].value = (int)manager.CurrentPianoAutoPedal;
         settings[ChordSpreadIndex].value = manager.SpatialStopWindowMs;
@@ -1272,6 +1304,12 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             }
             case ShowCentreCueIndex:
                 manager.SetShowCentreCue(settings[ShowCentreCueIndex].value >= 0.5f);
+                break;
+            case PianoSpaceIndex:
+                manager.SetPianoSpace(settings[PianoSpaceIndex].value);
+                break;
+            case PianoResonanceIndex:
+                manager.SetPianoResonance(settings[PianoResonanceIndex].value);
                 break;
             case NormalizeLoudnessIndex:
                 manager.SetNormalizeMusicLoudness(
@@ -1611,6 +1649,15 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         settings[CreateSongCategoryIndex].title = CurrentLanguage == AppLanguage.SimplifiedChinese
             ? "创建分类"
             : IsChinese ? "建立分類" : "Create Category";
+
+        settings[LinkLibraryIndex].title = CurrentLanguage == AppLanguage.SimplifiedChinese
+            ? "链接外部曲库"
+            : IsChinese ? "連結外部曲庫" : "Link External Library";
+
+        settings[PianoSpaceIndex].title = simplified ? "钢琴空间感"
+            : zh ? "鋼琴空間感" : "Piano Space";
+        settings[PianoResonanceIndex].title = simplified ? "琴弦共鸣"
+            : zh ? "琴弦共鳴" : "String Resonance";
 
         settings[InputModeIndex].discreteLabels = simplified
             ? new[] { "键盘", "MIDI（原配置）", "MIDI 键盘", "MIDI（自适应）" }

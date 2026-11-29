@@ -174,6 +174,11 @@ public class ParticleEffectPlayer : MonoBehaviour
     private static readonly int HoldUvZoomId = Shader.PropertyToID("_UvZoom");
     private static MaterialPropertyBlock sharedMagicBlock;
 
+    /// <summary>魔法陣圖層的材質參數塊池。</summary>
+    private readonly Queue<MaterialPropertyBlock> magicBlockPool =
+        new Queue<MaterialPropertyBlock>();
+    private const int MagicBlockPoolCap = 96;
+
     private sealed class HoldRotatingEffect
     {
         public GameObject Object;
@@ -192,6 +197,17 @@ public class ParticleEffectPlayer : MonoBehaviour
         public Quaternion Rotation;
         public NoteController Owner;
         public float LastAppliedAlpha;
+        /// <summary>
+        /// 這一層自己的材質參數塊，一直留著。
+        /// </summary>
+        /// <remarks>
+        /// 沒有它的話，每幀要改碎裂量就得先
+        /// <c>GetPropertyBlock</c> 把整塊読回來（裡面有十幾個顏色和數值）、
+        /// 改一個 float、再寫回去 —— 一次判定會開三層，密譜下同時活著的層數
+        /// 數十個，那是每幀數十次多餘的原生読寫。持有自己的塊之後，調整只
+        /// 剩一次 <c>SetPropertyBlock</c>。
+        /// </remarks>
+        public MaterialPropertyBlock Block;
     }
 
     public bool TryGetJudgmentStarFanSettings(out int burstCount, out float holdRate,
@@ -635,6 +651,28 @@ public class ParticleEffectPlayer : MonoBehaviour
         return go;
     }
 
+    /// <summary>
+    /// 一層魔法陣的材質參數塊。跟貼圖物件一樣池起來：密譜下一秒鐘要開幾十層，
+    /// 每層配置一個就是白白給 GC 的垃垃。
+    /// </summary>
+    private MaterialPropertyBlock RentMagicBlock()
+    {
+        MaterialPropertyBlock block = magicBlockPool.Count > 0
+            ? magicBlockPool.Dequeue()
+            : new MaterialPropertyBlock();
+        // 上一份的色盤不能留著：接下來 ApplyHoldMagicPalette 會把它要的那幾項全部
+        // 寫滿，但别人曾經寫过的額外欄位沒人負責清。
+        block.Clear();
+        return block;
+    }
+
+    private void ReturnMagicBlock(MaterialPropertyBlock block)
+    {
+        if (block == null) return;
+        if (magicBlockPool.Count >= MagicBlockPoolCap) return;
+        magicBlockPool.Enqueue(block);
+    }
+
     private void ReturnMagicSprite(GameObject go)
     {
         if (go == null) return;
@@ -652,8 +690,10 @@ public class ParticleEffectPlayer : MonoBehaviour
     {
         if (effect == null) return;
         ReturnMagicSprite(effect.Object);
+        ReturnMagicBlock(effect.Block);
         effect.Object = null;
         effect.Renderer = null;
+        effect.Block = null;
         effect.Owner = null;
     }
 
@@ -707,12 +747,17 @@ public class ParticleEffectPlayer : MonoBehaviour
 
         if (Mathf.Abs(spread - effect.LastAppliedSpread) > 0.0005f)
         {
-            sharedMagicBlock ??= new MaterialPropertyBlock();
-            // Reads the renderer's existing block first, so the palette this
-            // effect was given survives the per-frame spread write.
-            effect.Renderer.GetPropertyBlock(sharedMagicBlock);
-            sharedMagicBlock.SetFloat(HoldShardSpreadId, spread);
-            effect.Renderer.SetPropertyBlock(sharedMagicBlock);
+            // 色盤就寫在這一塊裡，所以改碎裂量不用先把它読回來。
+            MaterialPropertyBlock block = effect.Block;
+            if (block == null)
+            {
+                // 沒有自己的塊（舊的幾條幾何圖層）才走原本的路：読回來、改、寫回去。
+                sharedMagicBlock ??= new MaterialPropertyBlock();
+                block = sharedMagicBlock;
+                effect.Renderer.GetPropertyBlock(block);
+            }
+            block.SetFloat(HoldShardSpreadId, spread);
+            effect.Renderer.SetPropertyBlock(block);
             effect.LastAppliedSpread = spread;
         }
     }
@@ -726,9 +771,10 @@ public class ParticleEffectPlayer : MonoBehaviour
         if (sprite == null) return null;
 
         GameObject go = RentMagicSprite(objectName, out SpriteRenderer renderer);
+        MaterialPropertyBlock block = RentMagicBlock();
         renderer.sprite = sprite;
         renderer.sharedMaterial = GetOrCreateHoldMagicForegroundMaterial();
-        ApplyHoldMagicPalette(renderer, rightHand, opacity, radialScale, 0f,
+        ApplyHoldMagicPalette(block, renderer, rightHand, opacity, radialScale, 0f,
             magicShatterShards, uvZoom);
         renderer.sortingLayerID = sortingLayerId;
         renderer.sortingOrder = sortingOrder;
@@ -742,6 +788,7 @@ public class ParticleEffectPlayer : MonoBehaviour
         {
             Object = go,
             Renderer = renderer,
+            Block = block,
             DegreesPerSecond = speed,
             Angle = initialAngle,
             BaseScale = new Vector3(scale, scale, 1f),
@@ -974,13 +1021,14 @@ public class ParticleEffectPlayer : MonoBehaviour
 
         const float coreOpacity = 0.72f;
         GameObject go = RentMagicSprite("HoldContactCore_Foreground", out SpriteRenderer renderer);
+        MaterialPropertyBlock block = RentMagicBlock();
         renderer.sprite = sprite;
         renderer.sharedMaterial = GetOrCreateHoldContactCoreMaterial();
         // A small bias lifts the core clear of the deepest theme colour without
         // pushing it into the gilding, which belongs to the rim. Its own material
         // keeps the glow low enough that the seal's engraving still reads through
         // the swell rather than being blown out by it.
-        ApplyHoldMagicPalette(renderer, rightHand, coreOpacity, 1f, 0.15f,
+        ApplyHoldMagicPalette(block, renderer, rightHand, coreOpacity, 1f, 0.15f,
             magicShatterShards, 1f, softGradient: true);
         renderer.sortingLayerID = sortingLayerId;
         renderer.sortingOrder = sortingOrder;
@@ -991,6 +1039,7 @@ public class ParticleEffectPlayer : MonoBehaviour
         {
             Object = go,
             Renderer = renderer,
+            Block = block,
             DegreesPerSecond = 0f,
             BaseScale = new Vector3(
                 targetWidth / Mathf.Max(0.001f, sprite.bounds.size.x),
@@ -1278,11 +1327,20 @@ public class ParticleEffectPlayer : MonoBehaviour
     /// **鍍金交接的窗口是從 property block 餵的，block 會蓋掉材質上的值** ——
     /// 不給它寬的那一組，那團柔光斑中間就會被切出一道硬邊。
     /// </param>
-    private static void ApplyHoldMagicPalette(SpriteRenderer renderer, bool redSide, float opacity,
+    /// <summary>
+    /// 把整套色盤寫進 <paramref name="block"/> 再交給 renderer。
+    /// </summary>
+    /// <remarks>
+    /// 塊是呼叫端給的（每一層自己那一個，已經 Clear 過）。原本這裡自己
+    /// <c>new MaterialPropertyBlock()</c> 再 <c>GetPropertyBlock</c> 読一遍：配置和読回
+    /// 那一遍都是白做的 —— 下面把每一項都寫滿了，含碎裂量归零。
+    /// </remarks>
+    private static void ApplyHoldMagicPalette(MaterialPropertyBlock block,
+        SpriteRenderer renderer, bool redSide, float opacity,
         float radialScale, float radialBias, int shardCount, float uvZoom,
         bool softGradient = false)
     {
-        if (renderer == null) return;
+        if (renderer == null || block == null) return;
         // Both hands share one gilded rim; only the body of the seal carries the
         // hand colour. Neither end sits near black, because under SrcAlpha
         // blending a dark ink subtracts light from the track instead of glowing,
@@ -1346,8 +1404,6 @@ public class ParticleEffectPlayer : MonoBehaviour
         // left in the SpriteRenderer vertex colour, avoiding pipelines that drop
         // or whiten SpriteRenderer tint before the custom fragment shader.
         renderer.color = new Color(1f, 1f, 1f, Mathf.Clamp01(opacity));
-        var block = new MaterialPropertyBlock();
-        renderer.GetPropertyBlock(block);
         AccentFamily innerFamily = ResolveAccentFamily(inner, false);
         AccentFamily outerFamily = ResolveAccentFamily(gilding, true);
         if (NextSealIsFlawless)
@@ -1710,10 +1766,10 @@ public class ParticleEffectPlayer : MonoBehaviour
         sortingOrder = Mathf.Max(1, foregroundSortingOrder - 1);
         if (note == null) return;
 
-        Renderer noteVisual = null;
-        Transform runtimeSprite = note.transform.Find("RuntimeSprite");
-        if (runtimeSprite != null) noteVisual = runtimeSprite.GetComponent<Renderer>();
-        if (noteVisual == null) noteVisual = note.GetComponent<Renderer>();
+        // 音符自己在 Initialize 就把這兩個 Renderer 抓好了。原本這裡是
+        // transform.Find("RuntimeSprite")（按名字走過所有子物件）再加兩次 GetComponent，
+        // 而每打中一顆音符就會走一次。
+        Renderer noteVisual = note.SortingSourceRenderer;
         if (noteVisual == null) noteVisual = note.GetComponentInChildren<Renderer>();
         if (noteVisual == null) return;
 
@@ -1835,6 +1891,7 @@ public class ParticleEffectPlayer : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("magicFx");
         if (!IsHoldMagicCircleVisible())
         {
             if (activeHoldEffects.Count > 0 || activeHoldContactCores.Count > 0 ||
@@ -2166,6 +2223,23 @@ public static class HitEffectRouter
 {
     private static bool loggedEmitterChoice;
 
+    // ── 每一次判定都不准掃場景 ───────────────────────────────
+    //
+    // 這裡原本每打中一顆音符就做兩件掃全場的事：
+    //
+    //   * PreferModernEmitter 用 Resources.FindObjectsOfTypeAll<HitParticleManager>()
+    //     把舊的發射器關掉 —— 那個 API 會走過**所有已載入的物件**（含資產），
+    //     還配置一個陣列回來。
+    //   * StopHold 問 HitParticleManager.Instance，場景裡沒有舊發射器時它永遠是
+    //     null，於是每次放開長條都再掃一次。
+    //
+    // 兩件事的答案在一個場景裡從頭到尾都一樣（場景裡有哪些發射器不會變），所以
+    // 改成載入場景時各做一次、結果快取起來。判定路徑只剩一次參考比較。
+    private static ParticleEffectPlayer cachedModern;
+    private static HitParticleManager cachedLegacy;
+    private static bool legacyResolved;
+    private static bool legacySweepDone;
+
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
     private static void InstallScenePrewarm()
     {
@@ -2173,8 +2247,41 @@ public static class HitEffectRouter
         SceneManager.sceneLoaded += OnSceneLoaded;
     }
 
+    /// <summary>場景換了，快取就不能再用。</summary>
+    private static void InvalidateEmitterCache()
+    {
+        cachedModern = null;
+        cachedLegacy = null;
+        legacyResolved = false;
+        legacySweepDone = false;
+    }
+
+    /// <summary>這個場景的新發射器。找不到才掃，掃到就一直用。</summary>
+    private static ParticleEffectPlayer ResolveModern()
+    {
+        if (cachedModern != null) return cachedModern;
+        cachedModern = ParticleEffectPlayer.Instance ?? FindSceneComponent<ParticleEffectPlayer>();
+        return cachedModern;
+    }
+
+    /// <summary>
+    /// 這個場景的舊發射器，**包含「沒有」這個答案**。
+    /// </summary>
+    /// <remarks>
+    /// 快取 null 是重點：沒有舊發射器是常態，不記下來的話每次呼叫都要白掃一遍。
+    /// </remarks>
+    private static HitParticleManager ResolveLegacy()
+    {
+        if (cachedLegacy != null) return cachedLegacy;
+        if (legacyResolved) return null;
+        legacyResolved = true;
+        cachedLegacy = HitParticleManager.Instance ?? FindSceneComponent<HitParticleManager>();
+        return cachedLegacy;
+    }
+
     private static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
+        InvalidateEmitterCache();
         // The judgment mesh manager builds a 16-quad pool, loads its material and
         // instantiates a runtime copy of it — all inside Awake. It was only ever
         // reached from a hit path (ShowNoteMeshEffect), so that whole setup landed
@@ -2184,14 +2291,14 @@ public static class HitEffectRouter
 
         // The original scene stores ParticleManager inactive. Wake and prewarm
         // it during scene loading so the first judgment never pays pool setup.
-        var modern = FindSceneComponent<ParticleEffectPlayer>();
+        var modern = ResolveModern();
         if (modern != null)
         {
             PreferModernEmitter(modern);
             return;
         }
 
-        var legacy = FindSceneComponent<HitParticleManager>();
+        var legacy = ResolveLegacy();
         if (legacy != null) EnsureActive(legacy);
     }
 
@@ -2206,7 +2313,7 @@ public static class HitEffectRouter
             try { PianoKeysound.PlayJudgedNote(note, laneId); } catch { }
         }
 
-        var modern = ParticleEffectPlayer.Instance ?? FindSceneComponent<ParticleEffectPlayer>();
+        var modern = ResolveModern();
         if (modern != null)
         {
             PreferModernEmitter(modern);
@@ -2215,7 +2322,7 @@ public static class HitEffectRouter
             return;
         }
 
-        var legacy = HitParticleManager.Instance ?? FindSceneComponent<HitParticleManager>();
+        var legacy = ResolveLegacy();
         if (legacy != null)
         {
             EnsureActive(legacy);
@@ -2228,7 +2335,7 @@ public static class HitEffectRouter
     {
         if (note == null) return;
 
-        var modern = ParticleEffectPlayer.Instance ?? FindSceneComponent<ParticleEffectPlayer>();
+        var modern = ResolveModern();
         if (modern != null)
         {
             PreferModernEmitter(modern);
@@ -2237,7 +2344,7 @@ public static class HitEffectRouter
             return;
         }
 
-        var legacy = HitParticleManager.Instance ?? FindSceneComponent<HitParticleManager>();
+        var legacy = ResolveLegacy();
         if (legacy != null)
         {
             EnsureActive(legacy);
@@ -2249,10 +2356,10 @@ public static class HitEffectRouter
     {
         if (ReferenceEquals(note, null)) return;
 
-        var modern = ParticleEffectPlayer.Instance ?? FindSceneComponent<ParticleEffectPlayer>();
+        var modern = ResolveModern();
         if (modern != null) modern.StopHoldRotation(note);
 
-        var legacy = HitParticleManager.Instance ?? FindSceneComponent<HitParticleManager>();
+        var legacy = ResolveLegacy();
         if (legacy != null) legacy.StopHoldEmission(note);
     }
 
@@ -2284,6 +2391,12 @@ public static class HitEffectRouter
 
         // Never let the old laser-based emitter compete with the classical
         // Ring / Pin / Flower implementation in a standalone player build.
+        //
+        // 一個場景只需要做一次：關掉之後不會有人把它開回來，而這個掃描是
+        // Resources.FindObjectsOfTypeAll —— 放在每一次判定上等於每打中一顆音符
+        // 就走過一遍所有已載入的物件。
+        if (legacySweepDone) return;
+        legacySweepDone = true;
         var legacyEmitters = Resources.FindObjectsOfTypeAll<HitParticleManager>();
         for (int i = 0; i < legacyEmitters.Length; i++)
         {
