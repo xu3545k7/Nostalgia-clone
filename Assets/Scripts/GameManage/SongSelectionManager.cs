@@ -4233,6 +4233,11 @@ public class SongSelectionManager : MonoBehaviour
         // 只掛中央那張的話，每次捲動都會看到它憑空出現又消失。
         SongLevelRibbon ribbon = SongLevelRibbon.Attach(slot.root);
         if (ribbon != null) ribbon.Show(option);
+        // 右上角那枚全連印記（這一階清過沒有）走同一個入口，理由和書籤一樣：
+        // 卡片交接時三張要長得一樣。它跟著難度記憶那一階，所以和左上角書籤寫的
+        // 等級永遠講同一張譜。
+        FullComboSeal seal = FullComboSeal.Attach(slot.root, FullComboSeal.Spot.SongCard);
+        if (seal != null) seal.Show(option);
 
         if (!hasOption)
         {

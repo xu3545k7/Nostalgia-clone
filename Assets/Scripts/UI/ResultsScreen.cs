@@ -197,6 +197,7 @@ public class ResultsScreen : MonoBehaviour
     private RectTransform authorRuleRight;
     /// <summary>左上角垂下來的那條書籤：這一局打的是哪一階、幾級。</summary>
     private SongLevelRibbon levelRibbon;
+    private FullComboSeal fullComboSeal;
     private TextMeshProUGUI rankText;
     private TextMeshProUGUI achievementText;
     private TextMeshProUGUI maxComboText;
@@ -537,6 +538,17 @@ public class ResultsScreen : MonoBehaviour
         // 它印的是**剛剛打完的那一份**，不是慣用的那一階（Show(string, int) 而不是
         // Show(option)）—— 這一頁在講一局已經發生的事。
         levelRibbon = SongLevelRibbon.Attach(page);
+
+        // 全連的印記蓋在這一頁的右上角，和左上角的書籤對望。
+        //
+        // 原本全連只在頁底那行小字裡出現，而且是夾在中間的三個字（「本機前三名新
+        // 紀錄   ·   #1   ·   全連擊」）—— 整頁字級最小的一行，講的是整局最難的
+        // 一件事。一枚章抵得過那三個字。
+        //
+        // 為什麼在**左頁**：右頁的版面有兩套（演奏會模式整欄重排，勳章還會收起來），
+        // 左頁兩種模式都一樣。而且左頁講的是「這一首、這一階」，印記和書籤是同一類
+        // 資訊；分數、名次、判定表是「這一局」，在右頁。
+        fullComboSeal = FullComboSeal.Attach(page, FullComboSeal.Spot.ResultsPage);
         AddRule(page, new Vector2(0f, 79f), 575f);
     }
 
@@ -1468,6 +1480,12 @@ public class ResultsScreen : MonoBehaviour
                     $"NEW LOCAL TOP 3   ·   #{lastLocalPlacement}{fullCombo}");
             }
         }
+
+        // 蓋章的條件和上面那行字裡的「全連擊」**是同一個**，不是另外寫一套：
+        // 判斷寫兩份的話，遲早會有一局字說全連、章沒蓋（或者反過來）。
+        // 自動演奏不蓋 —— 那不是人打的，recordText 在那個情況也不印全連。
+        if (fullComboSeal != null)
+            fullComboSeal.Show(judged > 0 && totalMiss == 0 && !lastResultWasAuto);
     }
 
     private void UpdateSongPresentation()

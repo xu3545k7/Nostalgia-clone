@@ -56,17 +56,28 @@ internal sealed class LaurelGraphic : MaskableGraphic
 
         for (int side = -1; side <= 1; side += 2)
         {
-            // 從底部（180°）往上掃到頂端的缺口。side = −1 走左邊、+1 走右邊。
-            float from = 180f - Gap * 0.5f;
-            float to = Gap * 0.5f;
+            // 從正下方（0°）往上掃到頂端的缺口。side = −1 走左邊、+1 走右邊。
+            //
+            // **角度是從底部量的，不是從右邊。** on 的定義是 (sin a, −cos a)：
+            // a = 0 指向正下方，a = 180 指向正上方。所以「從底部往上抱、頂端留
+            // Gap」就是 0 掃到 180 − Gap/2，兩束各走一邊。
+            //
+            // 上一版寫的是 `90 + side * Lerp(180 − Gap/2, Gap/2, t)`。那個多出來的
+            // 90 把整個冠轉了四分之一圈，掃的範圍又只有 120°：畫出來是**上下**兩束、
+            // 左右各開一個大口，葉子還朝外翻 —— 像兩隻鳥，不像一頂冠。
+            //
+            // 這個錯在 40px 的清單裡看不出來（那個尺寸下它只是「一團金色的東西」），
+            // 是放到結算頁的 76px 才現形的。
+            float from = 0f;
+            float to = 180f - Gap * 0.5f;
             float offset = side < 0 ? 0f : Phase;
 
             // 莖：一段沿著圓弧的細帶。
             const int stemSteps = 12;
             for (int i = 0; i < stemSteps; i++)
             {
-                float a0 = Mathf.Deg2Rad * (90f + side * Mathf.Lerp(from, to, i / (float)stemSteps));
-                float a1 = Mathf.Deg2Rad * (90f + side * Mathf.Lerp(from, to, (i + 1) / (float)stemSteps));
+                float a0 = Mathf.Deg2Rad * (side * Mathf.Lerp(from, to, i / (float)stemSteps));
+                float a1 = Mathf.Deg2Rad * (side * Mathf.Lerp(from, to, (i + 1) / (float)stemSteps));
                 Vector2 p0 = centre + new Vector2(Mathf.Sin(a0), -Mathf.Cos(a0)) * radius;
                 Vector2 p1 = centre + new Vector2(Mathf.Sin(a1), -Mathf.Cos(a1)) * radius;
                 Vector2 n0 = (p0 - centre).normalized * stem * 0.5f;
@@ -79,9 +90,11 @@ internal sealed class LaurelGraphic : MaskableGraphic
                 float t = (i + 0.5f + offset) / (LeavesPerSide + 0.35f);
                 if (t >= 1f) continue;
                 float deg = Mathf.Lerp(from, to, t);
-                float a = Mathf.Deg2Rad * (90f + side * deg);
+                float a = Mathf.Deg2Rad * (side * deg);
                 Vector2 on = new Vector2(Mathf.Sin(a), -Mathf.Cos(a));     // 向外
-                Vector2 along = new Vector2(on.y, -on.x) * side;           // 沿著莖往上
+                // 沿著莖往上＝**掃描前進的方向**（圓的切線）。符號跟著掃描方向走：
+                // 寫反的話葉子會朝底部倒，整個冠讀起來是往下掉的。
+                Vector2 along = new Vector2(-on.y, on.x) * side;
                 Vector2 root = centre + on * radius;
 
                 // 葉子朝外並且往上傾：越靠近頂端的葉子越立起來，那是編冠的樣子。
