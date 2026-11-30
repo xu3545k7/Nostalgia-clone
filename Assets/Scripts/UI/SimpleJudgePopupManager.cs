@@ -436,12 +436,34 @@ public class SimpleJudgePopupManager : MonoBehaviour
             {
                 // 和判定字同一條路：畫在所有幾何前面。字被軌道或背景切掉一半，
                 // 讀起來不是「被擋住」，是「字壞了」。
+                //
+                // **換 shader，不是設屬性。** 上一版寫的是
+                // `if (fm.HasProperty("_ZTestMode")) fm.SetFloat("_ZTestMode", always);`
+                // 可是 TMP 的字型 shader（TMP_SDF）那一行是
+                // `ZTest [unity_GUIZTestMode]` —— 那是 Unity 餵給 Canvas 的**全域**
+                // 變數，不是材質屬性。兩個 HasProperty 都回 false，所以整段深度設定
+                // 從來沒有生效過：這一行字的深度測試一直由 Canvas 的全域值決定，而
+                // 它根本不在 Canvas 裡。
+                //
+                // 這種壞法在靜態閱讀下看起來是對的（名字猜了兩個、還包了
+                // HasProperty 保護），只有去翻 shader 才會發現兩個名字都不存在。
+                //
+                // TMP 本來就附一個把 ZTest 寫死成 Always 的變體（Distance Field
+                // Overlay），屬性表和 TMP_SDF 一模一樣，所以換過去不會掉任何設定
+                // （描邊、字面色、SDF 的那幾個比例都是同名屬性）。它沒有被任何
+                // 資產引用，build 會剝掉 —— 已經加進 GraphicsSettings 的
+                // Always Included Shaders，和 JudgePopupOverlay 同一個理由。
+                Shader overlay = Shader.Find("TextMeshPro/Distance Field Overlay");
+                if (overlay != null && fm.shader != overlay) fm.shader = overlay;
                 fm.renderQueue = ForegroundRenderQueue;
-                var always = (float)UnityEngine.Rendering.CompareFunction.Always;
-                if (fm.HasProperty("_ZTestMode")) fm.SetFloat("_ZTestMode", always);
-                if (fm.HasProperty("_ZTest")) fm.SetFloat("_ZTest", always);
+                // 第二道，給「shader 還是被剝掉了」或「TMP 換過版」的情況：render
+                // state 的 `[name]` 會先查材質自己的屬性，所以寫一個同名的屬性進去
+                // 也蓋得掉全域值。shader 的 Properties 沒宣告它，SetFloat 照樣存。
+                fm.SetFloat("unity_GUIZTestMode",
+                    (float)UnityEngine.Rendering.CompareFunction.Always);
+                // 這一個名字是真的存在的（TMP_SDF 的 Properties 有 _CullMode），
+                // 預設就是 0；寫一次是為了不被字型資產上存的值影響。
                 if (fm.HasProperty("_CullMode")) fm.SetFloat("_CullMode", 0f);
-                if (fm.HasProperty("_Cull")) fm.SetFloat("_Cull", 0f);
             }
 
             var mr = go.GetComponent<MeshRenderer>();
