@@ -240,6 +240,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
     private const int LinkLibraryIndex = 65;
     private const int PianoSpaceIndex = 66;
     private const int PianoResonanceIndex = 67;
+    private const int DeveloperToolsIndex = 68;
 
     /// <summary>
     /// 只有在判定預設是「自訂」的時候才看得到的那幾項。
@@ -776,7 +777,11 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             // 踏板踩著時，敲一顆音會把對得上泛音的其他弦也帶起來。0 ＝ 每顆音
             // 都是一段各自獨立的錄音，彼此之間什麼都沒發生。
             new SettingData { title = "String Resonance", value = 0.5f, min = 0f, max = 1f,
-                step = 0.05f, unit = "%", isPercentage = true }
+                step = 0.05f, unit = "%", isPercentage = true },
+            // 直接對譜面檔案動刀的那幾支工具（現在只有長條尾端處理）。擺在曲庫管理裡面
+            // 而不是另開一個分類：它要動的是「哪一首的哪一個難度」，而那件事只有在曲庫
+            // 管理這一層才講得清楚。
+            new SettingData { title = "Developer Tools", isAction = true }
         };
 
         groupMembers.Clear();
@@ -833,7 +838,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             StartDelayIndex, DebugModeIndex);
         SetGroup(SettingsCategory.SongManagement, SettingsGroup.Library,
             AddSongsIndex, EditSongsIndex, DeleteSongsIndex, CreateSongCategoryIndex,
-            LinkLibraryIndex);
+            LinkLibraryIndex, DeveloperToolsIndex);
         // 語言擺在輸入模式前面：這裡的參數順序就是列的順序，而語言是
         // 整頁唯一一列「看不懂介面的人也讀得懂」的東西（選項印的是各語言
         // 自己的名字），所以它要是第一列。
@@ -1653,6 +1658,10 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         settings[LinkLibraryIndex].title = CurrentLanguage == AppLanguage.SimplifiedChinese
             ? "链接外部曲库"
             : IsChinese ? "連結外部曲庫" : "Link External Library";
+
+        settings[DeveloperToolsIndex].title = CurrentLanguage == AppLanguage.SimplifiedChinese
+            ? "开发者选项"
+            : IsChinese ? "開發者選項" : "Developer Tools";
 
         settings[PianoSpaceIndex].title = simplified ? "钢琴空间感"
             : zh ? "鋼琴空間感" : "Piano Space";

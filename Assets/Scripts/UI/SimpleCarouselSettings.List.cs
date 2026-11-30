@@ -1234,18 +1234,20 @@ public partial class SimpleCarouselSettings
 
         if (index == AddSongsIndex || index == EditSongsIndex ||
             index == DeleteSongsIndex || index == CreateSongCategoryIndex ||
-            index == LinkLibraryIndex)
+            index == LinkLibraryIndex || index == DeveloperToolsIndex)
         {
             RuntimeSongLibraryPanel.ManagementMode mode =
                 index == CreateSongCategoryIndex
                     ? RuntimeSongLibraryPanel.ManagementMode.CreateCategory
                     : index == LinkLibraryIndex
                         ? RuntimeSongLibraryPanel.ManagementMode.LinkLibrary
-                        : index == EditSongsIndex
-                            ? RuntimeSongLibraryPanel.ManagementMode.Edit
-                            : index == DeleteSongsIndex
-                                ? RuntimeSongLibraryPanel.ManagementMode.Delete
-                                : RuntimeSongLibraryPanel.ManagementMode.Add;
+                        : index == DeveloperToolsIndex
+                            ? RuntimeSongLibraryPanel.ManagementMode.DeveloperTools
+                            : index == EditSongsIndex
+                                ? RuntimeSongLibraryPanel.ManagementMode.Edit
+                                : index == DeleteSongsIndex
+                                    ? RuntimeSongLibraryPanel.ManagementMode.Delete
+                                    : RuntimeSongLibraryPanel.ManagementMode.Add;
             RuntimeSongLibraryPanel.OpenFromSettings(
                 settingsPanel != null ? settingsPanel.transform : transform, mode);
         }

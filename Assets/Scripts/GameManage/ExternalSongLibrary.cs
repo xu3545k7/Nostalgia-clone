@@ -1006,6 +1006,32 @@ public static class ExternalSongLibrary
         }
     }
 
+    /// <summary>
+    /// 曲庫裡每一首**玩家匯入的**曲目 id。
+    /// </summary>
+    /// <remarks>
+    /// 連結來的不算。連結只是指向別人的資料夾，那裡的檔案不歸這個曲庫管
+    /// （<see cref="TryGetSongDocument"/> 對連結來的 id 一律拒絕），所以任何
+    /// 「對整個曲庫做一件事」的工具都只能走這份清單。
+    ///
+    /// 同一首可能在索引裡佔好幾個分類，所以要去重。
+    /// </remarks>
+    public static List<string> GetOwnedSongIds()
+    {
+        EnsureCreated();
+        var ids = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IndexData index = ReadIndex(null);
+        foreach (Entry entry in index.songs)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.id)) continue;
+            if (IsLinkedId(entry.id)) continue;
+            if (!seen.Add(entry.id)) continue;
+            ids.Add(entry.id);
+        }
+        return ids;
+    }
+
     public static List<DifficultyInfo> GetDifficulties(string id, out string message)
     {
         var result = new List<DifficultyInfo>();

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -21,7 +22,16 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
         CreateCategory,
 
         /// <summary>連結一個放在別處的曲庫，曲子留在原地。</summary>
-        LinkLibrary
+        LinkLibrary,
+
+        /// <summary>
+        /// 直接對譜面檔案動刀的那幾支工具。
+        /// </summary>
+        /// <remarks>
+        /// 和另外五頁差在**改的東西不一樣**：那五頁改的是曲目的設定（名稱、分類、哪個檔案
+        /// 是譜面），這一頁改的是譜面檔案的內容。所以它自己一頁，而且每一支工具都先給預覽。
+        /// </remarks>
+        DeveloperTools
     }
 
     private static RuntimeSongLibraryPanel activeInstance;
@@ -63,6 +73,55 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
     private GameObject linkGroup;
     private TMP_InputField linkPathInput;
     private RectTransform linkListRoot;
+    private GameObject devGroup;
+    private TextMeshProUGUI devSongLabel;
+    private CategorySelector devDifficultyDropdown;
+    private TMP_InputField devGapInput;
+    private TMP_InputField devRingInput;
+    private Button devScopeButton;
+    private Button devSequentialButton;
+    private Button devRingButton;
+    private Button devTrimAllButton;
+    private Button devPreviewButton;
+    private Button devFixButton;
+    private Coroutine holdTailPass;
+
+    /// <summary>這次要動哪些譜面。</summary>
+    private enum DevScope
+    {
+        /// <summary>下拉選單上那一個難度。</summary>
+        Difficulty,
+
+        /// <summary>這首曲目的每一個難度。</summary>
+        Song,
+
+        /// <summary>
+        /// 曲庫裡每一首玩家匯入的曲目。
+        /// </summary>
+        /// <remarks>
+        /// 連結來的不算 —— 那些檔案在別人的資料夾裡，這個曲庫改不得
+        /// （<c>ExternalSongLibrary.GetOwnedSongIds</c>）。
+        /// </remarks>
+        Library
+    }
+
+    private DevScope devScope = DevScope.Difficulty;
+    private bool devSequentialGap = true;
+    private bool devRingLimit;
+    private bool devTrimAll;
+    private float holdTailArmedUntil;
+    private List<ExternalSongLibrary.DifficultyInfo> devDifficulties =
+        new List<ExternalSongLibrary.DifficultyInfo>();
+
+    /// <summary>
+    /// 數字欄用琴鍵加減時的 (最小, 最大, 一步多少)。
+    /// </summary>
+    /// <remarks>
+    /// 沒登記的照難度等級那條 1~99、一次一步 —— 這扇窗本來只有那一個數字欄，所以範圍是寫死
+    /// 的。間隔是毫秒（預設 40），一次加一要按四十下才到 80，而且 99 就到頂了。
+    /// </remarks>
+    private readonly Dictionary<TMP_InputField, Vector3Int> numberRanges =
+        new Dictionary<TMP_InputField, Vector3Int>();
     private List<ExternalSongLibrary.DifficultyInfo> difficultyInfos =
         new List<ExternalSongLibrary.DifficultyInfo>();
     private int selectedDifficultyIndex = -1;
@@ -125,6 +184,8 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
 
     private void Build()
     {
+        // 這扇窗整個重建過（換語言就會），上一輪那些欄位已經不在了。
+        numberRanges.Clear();
         window = new GameObject("SongLibraryWindow", typeof(RectTransform), typeof(CanvasRenderer),
             typeof(Image), typeof(Outline));
         window.layer = gameObject.layer;
@@ -156,6 +217,8 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
         BuildCategoryForm(categoryGroup.transform);
         linkGroup = AddGroup(window.transform, "LinkedLibraries");
         BuildLinkForm(linkGroup.transform);
+        devGroup = AddGroup(window.transform, "DeveloperTools");
+        BuildDeveloperForm(devGroup.transform);
 
         statusLabel = AddLabel(window.transform, string.Empty,
             0.045f, 0.015f, 0.955f, 0.115f, 15f, TextAlignmentOptions.TopLeft);
@@ -364,6 +427,484 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
         SetRect(linkListRoot, parent, 0.045f, 0.02f, 0.955f, 0.55f);
     }
 
+    // ===================== 開發者選項 =====================
+    //
+    // 製譜器有一整排這種工具，這裡只收**在遊戲裡發現問題時當場要用**的那幾支。第一支是
+    // 長條尾端處理：玩到一首譜面覺得長條拖過頭了，不必開製譜器、載譜面、找選單。
+    //
+    // 它和這扇窗的另外五頁有一個本質差別：**它改的是譜面檔案的內容**。所以版面上的順序
+    // 是「動到哪一份檔案 → 用什麼參數 → 先預覽 → 再寫檔」，而不是把按鈕擺在最順手的
+    // 地方。預覽排在執行前面也是這個理由。
+
+    /// <summary>開發者選項那一頁。</summary>
+    private void BuildDeveloperForm(Transform parent)
+    {
+        AddLabel(parent,
+            T("長條尾端處理：把長條的尾巴壓到「這隻手非放開不可的那一刻」之前。",
+                "长条尾端处理：把长条的尾巴压到「这只手非放开不可的那一刻」之前。",
+                "Hold tails: pull each tail back before the hand has to let go."),
+            0.045f, 0.895f, 0.955f, 0.965f, 17f, TextAlignmentOptions.Center);
+
+        AddLabel(parent, T("曲目", "曲目", "Song"),
+            0.045f, 0.800f, 0.17f, 0.865f, 16f, TextAlignmentOptions.MidlineLeft);
+        devSongLabel = AddLabel(parent, string.Empty,
+            0.18f, 0.800f, 0.955f, 0.865f, 16f, TextAlignmentOptions.MidlineLeft);
+        devSongLabel.textWrappingMode = TextWrappingModes.NoWrap;
+        devSongLabel.overflowMode = TextOverflowModes.Ellipsis;
+
+        AddLabel(parent, T("難度", "难度", "Difficulty"),
+            0.045f, 0.715f, 0.17f, 0.780f, 16f, TextAlignmentOptions.MidlineLeft);
+        devDifficultyDropdown = AddDropdown(parent, 0.18f, 0.715f, 0.60f, 0.780f);
+        devScopeButton = AddButton(parent, T("範圍", "范围", "Scope"),
+            0.62f, 0.715f, 0.955f, 0.780f, ToggleDevScope);
+
+        AddLabel(parent, T("尾端至少留出", "尾端至少留出", "Keep a gap of"),
+            0.045f, 0.630f, 0.24f, 0.695f, 16f, TextAlignmentOptions.MidlineLeft);
+        devGapInput = AddInput(parent, 0.25f, 0.630f, 0.38f, 0.695f,
+            HoldTailTool.DefaultGapMs.ToString());
+        devGapInput.contentType = TMP_InputField.ContentType.IntegerNumber;
+        devGapInput.text = HoldTailTool.DefaultGapMs.ToString();
+        numberRanges[devGapInput] = new Vector3Int(0, 1000, 5);
+        AddLabel(parent, T("毫秒", "毫秒", "ms"),
+            0.39f, 0.630f, 0.52f, 0.695f, 16f, TextAlignmentOptions.MidlineLeft);
+
+        devSequentialButton = AddButton(parent, T("前後關係", "前后关系", "Sequential"),
+            0.045f, 0.545f, 0.955f, 0.610f, ToggleDevSequential);
+        devRingButton = AddButton(parent, T("一串幾顆", "一串几颗", "Run length"),
+            0.045f, 0.460f, 0.74f, 0.525f, ToggleDevRing);
+        devRingInput = AddInput(parent, 0.76f, 0.460f, 0.88f, 0.525f, "5");
+        devRingInput.contentType = TMP_InputField.ContentType.IntegerNumber;
+        devRingInput.text = "5";
+        numberRanges[devRingInput] = new Vector3Int(1, 16, 1);
+        AddLabel(parent, T("顆", "颗", "notes"),
+            0.89f, 0.460f, 0.955f, 0.525f, 16f, TextAlignmentOptions.MidlineLeft);
+        devTrimAllButton = AddButton(parent, T("一律裁", "一律裁", "Trim all"),
+            0.045f, 0.375f, 0.955f, 0.440f, ToggleDevTrimAll);
+
+        devPreviewButton = AddButton(parent, T("預覽（不寫檔）", "预览（不写档）", "Preview"),
+            0.11f, 0.245f, 0.47f, 0.325f, PreviewHoldTails);
+        devFixButton = AddButton(parent, T("處理並寫檔", "处理并写档", "Fix & Write"),
+            0.53f, 0.245f, 0.89f, 0.325f, FixHoldTails);
+
+        AddLabel(parent,
+            T("只動純長條（顫音、滑奏、斷奏不碰），也不動隱藏音符 —— 它不佔按鍵，不會逼一隻手"
+                + "放開。動手之前會在譜面旁邊留一份 .holdtail.bak，而且只留第一次的原件。",
+                "只动纯长条（颤音、滑奏、断奏不碰），也不动隐藏音符 —— 它不占按键，不会逼一只手"
+                + "放开。动手之前会在谱面旁边留一份 .holdtail.bak，而且只留第一次的原件。",
+                "Only plain holds are touched, never trills, slides, staccato or hidden notes -- a "
+                + "hidden note is never pressed, so it cannot force a release. A .holdtail.bak "
+                + "of the untouched original is left beside the chart the first time."),
+            0.045f, 0.03f, 0.955f, 0.21f, 14f, TextAlignmentOptions.Top);
+
+        // 四顆切換鈕的字就是它們的值，所以一建好就要寫上去 —— 上面傳進 AddButton 的那幾個
+        // 短詞只是給物件取個看得懂的名字。
+        RefreshDeveloperCaptions();
+    }
+
+    private void ToggleDevScope()
+    {
+        devScope = devScope == DevScope.Difficulty ? DevScope.Song
+            : devScope == DevScope.Song ? DevScope.Library
+            : DevScope.Difficulty;
+        holdTailArmedUntil = 0f;
+        RefreshDeveloperCaptions();
+    }
+
+    private void ToggleDevSequential()
+    {
+        devSequentialGap = !devSequentialGap;
+        holdTailArmedUntil = 0f;
+        RefreshDeveloperCaptions();
+    }
+
+    private void ToggleDevRing()
+    {
+        devRingLimit = !devRingLimit;
+        holdTailArmedUntil = 0f;
+        RefreshDeveloperCaptions();
+    }
+
+    private void ToggleDevTrimAll()
+    {
+        devTrimAll = !devTrimAll;
+        holdTailArmedUntil = 0f;
+        RefreshDeveloperCaptions();
+    }
+
+    /// <summary>
+    /// 四顆切換鈕的字就是它們現在的值。
+    /// </summary>
+    /// <remarks>
+    /// 這扇窗沒有勾選框，而且不該為了這一頁長出一個 —— 琴鍵的游標只認 Button 和輸入欄
+    /// （見 <see cref="KindOf"/>），多一種控制項就要在那裡多一個分支。按鈕把狀態寫在自己
+    /// 的字上，滑鼠和琴鍵都不用改。
+    ///
+    /// 「一律裁到同手下一顆」打開時另外兩個選項沒有意義（那條規則根本不看衝突），所以跟著
+    /// 停用 —— 和製譜器那個對話框的 sync() 同一個行為。停用的控制項會自動從琴鍵的游標順序
+    /// 裡消失，因為 <see cref="CollectFocusables"/> 收的是「按得動的」。
+    /// </remarks>
+    private void RefreshDeveloperCaptions()
+    {
+        SetButtonCaption(devScopeButton,
+            devScope == DevScope.Library
+                ? T("範圍：整個曲庫（全部曲目）", "范围：整个曲库（全部曲目）",
+                    "Scope: the whole library")
+                : devScope == DevScope.Song
+                    ? T("範圍：這首全部難度", "范围：这首全部难度", "Scope: every difficulty")
+                    : T("範圍：只這個難度", "范围：只这个难度", "Scope: this difficulty"));
+        SetButtonCaption(devSequentialButton, devSequentialGap
+            ? T("同手下一顆沒重疊到就留間隔：開", "同手下一颗没重叠到就留间隔：开",
+                "Gap before a note that does not overlap: on")
+            : T("同手下一顆沒重疊到就留間隔：關", "同手下一颗没重叠到就留间隔：关",
+                "Gap before a note that does not overlap: off"));
+        SetButtonCaption(devRingButton, devRingLimit
+            ? T("長押底下串超過幾顆同手音就放開：開", "长押底下串超过几颗同手音就放开：开",
+                "Release after this many notes underneath: on")
+            : T("長押底下串超過幾顆同手音就放開：關", "长押底下串超过几颗同手音就放开：关",
+                "Release after this many notes underneath: off"));
+        SetButtonCaption(devTrimAllButton, devTrimAll
+            ? T("一律裁到同手下一顆（分解和弦也砍）：開", "一律裁到同手下一颗（分解和弦也砍）：开",
+                "Always trim to the next note of that hand: on")
+            : T("一律裁到同手下一顆（分解和弦也砍）：關", "一律裁到同手下一颗（分解和弦也砍）：关",
+                "Always trim to the next note of that hand: off"));
+
+        if (devSequentialButton != null) devSequentialButton.interactable = !devTrimAll;
+        if (devRingButton != null) devRingButton.interactable = !devTrimAll;
+        if (devRingInput != null) devRingInput.interactable = devRingLimit && !devTrimAll;
+        // 整首（或整個曲庫）都要處理的時候，選哪一個難度沒有意義。
+        if (devDifficultyDropdown != null)
+            devDifficultyDropdown.interactable = devScope == DevScope.Difficulty;
+    }
+
+    private static void SetButtonCaption(Button button, string caption)
+    {
+        if (button == null) return;
+        TextMeshProUGUI label = button.GetComponentInChildren<TextMeshProUGUI>(true);
+        if (label == null) return;
+        label.text = caption;
+        ClassicalBookUITheme.ApplyLocalizedFont(label);
+    }
+
+    /// <summary>開窗時把這一頁對準選歌畫面現在停在哪一首、哪一個難度。</summary>
+    private void RefreshDeveloperForm()
+    {
+        string id = selection != null ? selection.SelectedExternalSongId : null;
+        devDifficulties = string.IsNullOrEmpty(id)
+            ? new List<ExternalSongLibrary.DifficultyInfo>()
+            : ExternalSongLibrary.GetDifficulties(id, out _);
+
+        var labels = new List<string>();
+        for (int i = 0; i < devDifficulties.Count; i++) labels.Add(devDifficulties[i].DisplayLabel);
+        // 預選使用者剛剛在選歌畫面挑的那個難度。開這一頁的理由幾乎都是「剛才玩的那一份
+        // 譜面有問題」，所以預設值該是那一份，不是清單上的第一個。
+        string preferred = labels.Count > 0 ? labels[0] : null;
+        string playing = selection != null && selection.GetSelectedSong() != null
+            ? selection.GetSelectedSong().difficultyName
+            : null;
+        if (!string.IsNullOrEmpty(playing))
+        {
+            for (int i = 0; i < devDifficulties.Count; i++)
+            {
+                if (!string.Equals(devDifficulties[i].difficultyName, playing,
+                        StringComparison.OrdinalIgnoreCase)) continue;
+                preferred = devDifficulties[i].DisplayLabel;
+                break;
+            }
+        }
+        if (devDifficultyDropdown != null) devDifficultyDropdown.SetOptions(labels, preferred);
+
+        if (devSongLabel != null)
+        {
+            devSongLabel.text = string.IsNullOrEmpty(id)
+                ? T("（選歌畫面現在停的是內建或連結來的曲目）", "（选歌画面现在停的是内置或链接来的曲目）",
+                    "(the song selection is on a built-in or linked song)")
+                : selection.SelectedSongTitle;
+            ClassicalBookUITheme.ApplyLocalizedFont(devSongLabel);
+        }
+
+        holdTailArmedUntil = 0f;
+        SetHoldTailButtons(holdTailPass == null);
+        RefreshDeveloperCaptions();
+        SetStatus(string.IsNullOrEmpty(id)
+            ? T("這一頁只能改玩家匯入的曲目。請先在選歌畫面選一首。",
+                "这一页只能改玩家导入的曲目。请先在选歌画面选一首。",
+                "Only imported songs can be changed here. Pick one in song selection first.")
+            : T("先按「預覽」看會改幾顆，再決定要不要寫檔。",
+                "先按「预览」看会改几颗，再决定要不要写档。",
+                "Preview first to see how many notes would change."));
+    }
+
+    private ExternalSongLibrary.DifficultyInfo SelectedDevDifficulty()
+    {
+        string selected = devDifficultyDropdown?.SelectedValue;
+        ExternalSongLibrary.DifficultyInfo info = devDifficulties.Find(item =>
+            item != null && string.Equals(item.DisplayLabel, selected, StringComparison.Ordinal));
+        if (info == null && devDifficulties.Count > 0) info = devDifficulties[0];
+        return info;
+    }
+
+    private HoldTailTool.Options ReadHoldTailOptions()
+    {
+        int.TryParse(devGapInput != null ? devGapInput.text : null, out int gap);
+        int.TryParse(devRingInput != null ? devRingInput.text : null, out int ring);
+        return new HoldTailTool.Options
+        {
+            gapMs = Mathf.Clamp(gap, 0, 1000),
+            onlyConflicts = !devTrimAll,
+            sequentialGap = devSequentialGap,
+            maxRingNotes = devRingLimit ? Mathf.Clamp(ring, 1, 16) : 0
+        };
+    }
+
+    /// <summary>這次要動的譜面檔案。拿不到就把原因寫進 <paramref name="message"/>。</summary>
+    private List<string> CollectDeveloperCharts(out string message)
+    {
+        var charts = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (devScope == DevScope.Library)
+        {
+            List<string> ids = ExternalSongLibrary.GetOwnedSongIds();
+            for (int i = 0; i < ids.Count; i++)
+            {
+                List<ExternalSongLibrary.DifficultyInfo> all =
+                    ExternalSongLibrary.GetDifficulties(ids[i], out _);
+                for (int d = 0; d < all.Count; d++) AddDeveloperChart(charts, seen, all[d]);
+            }
+            message = charts.Count > 0
+                ? null
+                : T("曲庫裡沒有找得到的 JSON 譜面檔案。", "曲库里没有找得到的 JSON 谱面文件。",
+                    "No JSON chart files were found in the library.");
+            return charts;
+        }
+
+        string id = selection != null ? selection.SelectedExternalSongId : null;
+        if (string.IsNullOrEmpty(id))
+        {
+            message = T("請先在選歌畫面選一首玩家匯入的曲目；內建與連結來的曲目不能從這裡改。"
+                    + "（要一次處理全部，把範圍切到「整個曲庫」。）",
+                "请先在选歌画面选一首玩家导入的曲目；内置与链接来的曲目不能从这里改。"
+                    + "（要一次处理全部，把范围切到「整个曲库」。）",
+                "Pick an imported song in song selection first. Built-in and linked songs are "
+                    + "read-only. To do them all at once, switch the scope to the whole library.");
+            return charts;
+        }
+        if (devDifficulties.Count == 0)
+            devDifficulties = ExternalSongLibrary.GetDifficulties(id, out _);
+
+        if (devScope == DevScope.Song)
+        {
+            for (int i = 0; i < devDifficulties.Count; i++)
+                AddDeveloperChart(charts, seen, devDifficulties[i]);
+        }
+        else AddDeveloperChart(charts, seen, SelectedDevDifficulty());
+
+        message = charts.Count > 0
+            ? null
+            : T("找不到這首曲目的 JSON 譜面檔案。", "找不到这首曲目的 JSON 谱面文件。",
+                "No JSON chart file was found for this song.");
+        return charts;
+    }
+
+    private static void AddDeveloperChart(List<string> charts, HashSet<string> seen,
+        ExternalSongLibrary.DifficultyInfo info)
+    {
+        string path = info?.chartPath;
+        if (string.IsNullOrEmpty(path)) return;
+        // XML 的譜面匯入時就轉成 JSON 了，所以曲庫裡不該有；真的有的話這支工具讀不懂。
+        if (!path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) return;
+        // 同一份譜面被好幾個難度共用是常見的（有的只差 level），同一個檔案裁兩次沒意義。
+        if (!seen.Add(path)) return;
+        if (File.Exists(path)) charts.Add(path);
+    }
+
+    private void PreviewHoldTails()
+    {
+        holdTailArmedUntil = 0f;
+        StartHoldTailPass(true, false);
+    }
+
+    private void FixHoldTails()
+    {
+        // 和刪除曲目同一套：改檔案的動作要按兩次。第一次順便把預覽跑完，所以那句確認訊息
+        // 裡就寫著「會改幾顆、備份佔多少」—— 要確認的正是那兩個數字。
+        bool armed = Time.unscaledTime <= holdTailArmedUntil;
+        holdTailArmedUntil = 0f;
+        StartHoldTailPass(!armed, !armed);
+    }
+
+    /// <summary>
+    /// 跑一輪。<paramref name="arming"/> 為 true 表示這是「處理」的第一下，只預覽然後等確認。
+    /// </summary>
+    private void StartHoldTailPass(bool dryRun, bool arming)
+    {
+        if (holdTailPass != null) return;       // 跑著的時候兩顆鈕都停用，這裡只是保險
+        List<string> charts = CollectDeveloperCharts(out string message);
+        if (charts.Count == 0)
+        {
+            SetStatus(message, false);
+            return;
+        }
+
+        HoldTailTool.Options options = ReadHoldTailOptions();
+        MonoBehaviour runner = HoldTailRunner;
+        if (runner == null)
+        {
+            // 沒有地方跑 coroutine 就只好卡著做完。整個曲庫會停好幾秒，但那比「按了沒反應」
+            // 好 —— 而且這條路平常走不到。
+            FinishHoldTailPass(HoldTailTool.Run(charts, options, dryRun), charts, dryRun, arming);
+            return;
+        }
+        SetHoldTailButtons(false);
+        holdTailPass = runner.StartCoroutine(HoldTailPass(charts, options, dryRun, arming));
+    }
+
+    /// <summary>
+    /// 一幀做幾份，做滿 <see cref="HoldTailFrameBudgetMs"/> 就讓出去。
+    /// </summary>
+    /// <remarks>
+    /// 一份譜面平均 9 毫秒（這個曲庫 469 份共 407 MB 的 JSON），所以整個曲庫掃一遍要 4.3 秒，
+    /// 寫檔還要再加上備份的複製。一口氣做完就是畫面停著不動好幾秒 —— 使用者分不出那是當掉
+    /// 還是在做事，而這支工具正在改他的譜面。
+    /// </remarks>
+    private IEnumerator HoldTailPass(List<string> charts, HoldTailTool.Options options,
+        bool dryRun, bool arming)
+    {
+        var summary = new HoldTailTool.Summary();
+        var clock = Stopwatch.StartNew();
+        for (int i = 0; i < charts.Count; i++)
+        {
+            HoldTailTool.ProcessOne(charts[i], options, dryRun, summary);
+            if (clock.Elapsed.TotalMilliseconds < HoldTailFrameBudgetMs) continue;
+            clock.Restart();
+            if (charts.Count > 1)
+            {
+                SetStatus(Localize.F(
+                    dryRun ? "掃描中… {0} / {1} 份譜面。" : "處理中… {0} / {1} 份譜面。",
+                    dryRun ? "扫描中… {0} / {1} 份谱面。" : "处理中… {0} / {1} 份谱面。",
+                    dryRun ? "Scanning... {0} / {1} charts." : "Working... {0} / {1} charts.",
+                    i + 1, charts.Count));
+            }
+            yield return null;
+        }
+        holdTailPass = null;
+        SetHoldTailButtons(true);
+        FinishHoldTailPass(summary, charts, dryRun, arming);
+    }
+
+    private void FinishHoldTailPass(HoldTailTool.Summary summary, List<string> charts,
+        bool dryRun, bool arming)
+    {
+        if (!dryRun)
+        {
+            // 譜面的內容變了，算好的密度、雷達、節奏點全部不能用了（而那份快取靠檔案大小
+            // 判斷新舊，這種改動常常一個字節都沒變）。
+            if (summary.trimmed > 0)
+                for (int i = 0; i < charts.Count; i++) ChartAnalysisCache.Forget(charts[i]);
+            SetStatus(DescribeHoldTails(summary, false), summary.failed == 0);
+            return;
+        }
+
+        if (!arming || summary.trimmed == 0)
+        {
+            SetStatus(DescribeHoldTails(summary, true),
+                summary.failed == 0 && summary.trimmed > 0);
+            return;
+        }
+
+        holdTailArmedUntil = Time.unscaledTime + 8f;
+        string confirm = DescribeHoldTails(summary, true) + "\n"
+            + T("請在 8 秒內再按一次「處理並寫檔」確認。",
+                "请在 8 秒内再按一次「处理并写档」确认。",
+                "Press Fix & Write again within 8 seconds to confirm.");
+        if (summary.backupBytes > 0)
+        {
+            confirm += Localize.F("（原件備份會佔掉 {0} MB。）", "（原件备份会占掉 {0} MB。）",
+                " The backups will take {0} MB.", Megabytes(summary.backupBytes));
+        }
+        SetStatus(confirm, false);
+    }
+
+    /// <summary>一幀最多花在裁長條上的毫秒數。</summary>
+    private const double HoldTailFrameBudgetMs = 8.0;
+
+    /// <summary>
+    /// 借來跑 coroutine 的那個元件。
+    /// </summary>
+    /// <remarks>
+    /// **這個元件自己跑不了。** <see cref="Attach"/> 最後把它的 host 關掉了（窗本體是另一個
+    /// 物件，開窗時掛到設定頁底下），而關著的 GameObject 上 <c>StartCoroutine</c> 不會跑 ——
+    /// 它不丟例外，只是安靜地什麼都不做。選曲管理器在設定頁開著的時候一定是活的，因為設定頁
+    /// 就是從它開出來的。
+    /// </remarks>
+    private MonoBehaviour HoldTailRunner =>
+        selection != null && selection.isActiveAndEnabled ? selection : null;
+
+    private void SetHoldTailButtons(bool on)
+    {
+        // 停用的控制項會自動從琴鍵的游標順序裡消失（CollectFocusables 收的是按得動的），
+        // 所以跑的時候用琴也按不到第二下。
+        if (devPreviewButton != null) devPreviewButton.interactable = on;
+        if (devFixButton != null) devFixButton.interactable = on;
+    }
+
+    private static string Megabytes(long bytes)
+    {
+        double megabytes = bytes / 1048576.0;
+        return megabytes >= 10.0
+            ? megabytes.ToString("0", System.Globalization.CultureInfo.InvariantCulture)
+            : megabytes.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static string DescribeHoldTails(HoldTailTool.Summary summary, bool dryRun)
+    {
+        if (summary == null) return string.Empty;
+        var text = new System.Text.StringBuilder();
+        string seconds = (summary.shortenedMs / 1000.0).ToString("0.0",
+            System.Globalization.CultureInfo.InvariantCulture);
+        if (summary.trimmed == 0)
+        {
+            text.Append(Localize.F(
+                "看過 {0} 份譜面、{1} 顆長條，沒有一顆的尾端需要動。",
+                "看过 {0} 份谱面、{1} 颗长条，没有一颗的尾端需要动。",
+                "Looked at {0} charts and {1} holds; no tail needs changing.",
+                summary.charts, summary.holds));
+        }
+        else if (dryRun)
+        {
+            text.Append(Localize.F(
+                "預覽：{0} 份譜面、{1} 顆長條，其中 {2} 顆的尾端會縮短，共 {3} 秒；最長一顆砍掉 {4} 毫秒。",
+                "预览：{0} 份谱面、{1} 颗长条，其中 {2} 颗的尾端会缩短，共 {3} 秒；最长一颗砍掉 {4} 毫秒。",
+                "Preview: {0} charts, {1} holds, {2} tails would be shortened by {3}s in total; "
+                + "the longest cut is {4} ms.",
+                summary.charts, summary.holds, summary.trimmed, seconds, summary.longestCutMs));
+        }
+        else
+        {
+            text.Append(Localize.F(
+                "已處理：{0} 份譜面、{1} 顆長條，{2} 顆的尾端縮短，共 {3} 秒；最長一顆砍掉 {4} 毫秒。",
+                "已处理：{0} 份谱面、{1} 颗长条，{2} 颗的尾端缩短，共 {3} 秒；最长一颗砍掉 {4} 毫秒。",
+                "Done: {0} charts, {1} holds, {2} tails shortened by {3}s in total; "
+                + "the longest cut is {4} ms.",
+                summary.charts, summary.holds, summary.trimmed, seconds, summary.longestCutMs));
+            text.Append("\n");
+            text.Append(Localize.F(
+                "其中 {0} 顆的聲音長度跟著縮；原件留在旁邊的 .holdtail.bak（這次留了 {1} 份）。",
+                "其中 {0} 颗的声音长度跟着缩；原件留在旁边的 .holdtail.bak（这次留了 {1} 份）。",
+                "{0} of them had their sound length follow. A .holdtail.bak of the original sits "
+                + "beside the chart ({1} written this time).",
+                summary.soundFollowed, summary.backups));
+        }
+        if (summary.failed > 0)
+        {
+            text.Append("\n");
+            text.Append(Localize.F("有 {0} 份讀不起來：{1}", "有 {0} 份读不起来：{1}",
+                "{0} charts could not be read: {1}",
+                summary.failed, summary.firstError ?? string.Empty));
+        }
+        return text.ToString();
+    }
+
     /// <summary>重畫連結清單。每次開窗、每次連結或解除之後都要叫。</summary>
     /// <remarks>
     /// 整排重建而不是就地更新：行數會變，而每一行上面那顆「解除連結」綁的是**那一個
@@ -509,7 +1050,8 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
                 "Choose a folder whose subfolders each contain a register.json. "
                 + "That library's own library.json supplies the categories."));
         }
-        else if (managementMode != ManagementMode.LinkLibrary) LoadSelected();
+        else if (managementMode == ManagementMode.DeveloperTools) RefreshDeveloperForm();
+        else LoadSelected();
 
         // 開窗就讓游標停在第一顆上。用琴的人要先看得到游標在哪裡，才知道自己在哪一層。
         FocusFirst();
@@ -524,6 +1066,7 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
         selectionGroup.SetActive(edit || delete);
         categoryGroup.SetActive(managementMode == ManagementMode.CreateCategory);
         if (linkGroup != null) linkGroup.SetActive(managementMode == ManagementMode.LinkLibrary);
+        if (devGroup != null) devGroup.SetActive(managementMode == ManagementMode.DeveloperTools);
         if (saveButton != null) saveButton.gameObject.SetActive(edit);
         if (deleteButton != null) deleteButton.gameObject.SetActive(delete);
         if (manageDifficultyButton != null) manageDifficultyButton.gameObject.SetActive(edit);
@@ -552,6 +1095,9 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
                 break;
             case ManagementMode.LinkLibrary:
                 windowTitle.text = T("連結外部曲庫", "链接外部曲库", "Link External Library");
+                break;
+            case ManagementMode.DeveloperTools:
+                windowTitle.text = T("開發者選項", "开发者选项", "Developer Tools");
                 break;
             default:
                 windowTitle.text = T("新增曲目", "新增曲目", "Add Song");
@@ -1174,7 +1720,11 @@ public sealed class RuntimeSongLibraryPanel : MonoBehaviour
             if (field.contentType == TMP_InputField.ContentType.IntegerNumber)
             {
                 int.TryParse(field.text, out int value);
-                field.text = Mathf.Clamp(value + (direction >= 0 ? 1 : -1), 1, 99).ToString();
+                Vector3Int range = numberRanges.TryGetValue(field, out Vector3Int found)
+                    ? found
+                    : new Vector3Int(1, 99, 1);
+                int step = Mathf.Max(1, range.z) * (direction >= 0 ? 1 : -1);
+                field.text = Mathf.Clamp(value + step, range.x, range.y).ToString();
                 return;
             }
 

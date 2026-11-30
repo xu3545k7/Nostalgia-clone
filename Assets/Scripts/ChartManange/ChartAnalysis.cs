@@ -287,6 +287,59 @@ public static class ChartAnalysisCache
     }
 
     /// <summary>
+    /// 這份譜面的內容變了：把算好的數字全部丟掉，下次重新算。
+    /// </summary>
+    /// <remarks>
+    /// 快取檔案自己有一道「原始檔案大小變了就不信」的檢查（見 <see cref="TryLoadPrecomputed"/>），
+    /// 但那道檢查擋不住長條尾端處理這種改動：<c>"endTime": 1500</c> 改成 <c>"endTime": 1460</c>
+    /// 的位元組數一模一樣，檔案大小一個字節都沒變，於是雷達圖和密度曲線會繼續印上一版的數字。
+    ///
+    /// 記憶體那一份也要丟，而且不能只比字串：快取的鍵是 <c>external://</c> 開頭的譜面路徑，
+    /// 而會呼叫這裡的人手上拿的是本機路徑。兩邊都還原成本機完整路徑再比。
+    /// </remarks>
+    public static void Forget(string localChartPath)
+    {
+        if (string.IsNullOrWhiteSpace(localChartPath)) return;
+        string full = SafeFullPath(localChartPath);
+
+        var stale = new List<string>();
+        foreach (string key in completed.Keys)
+            if (SamePath(key, full)) stale.Add(key);
+        for (int i = 0; i < stale.Count; i++) completed.Remove(stale[i]);
+        stale.Clear();
+        foreach (string key in failed)
+            if (SamePath(key, full)) stale.Add(key);
+        for (int i = 0; i < stale.Count; i++) failed.Remove(stale[i]);
+
+        try
+        {
+            string cachePath = full.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                ? full.Substring(0, full.Length - 5) + CacheSuffix
+                : full + CacheSuffix;
+            if (File.Exists(cachePath)) File.Delete(cachePath);
+        }
+        catch (Exception ex)
+        {
+            // 刪不掉也只是下次讀到舊數字，不值得讓呼叫的人失敗。
+            BuildLogger.LogWarning($"ChartAnalysisCache: could not drop the cache for " +
+                                   $"'{full}': {ex.Message}");
+        }
+    }
+
+    private static bool SamePath(string chartFileName, string localFullPath)
+    {
+        if (string.IsNullOrWhiteSpace(chartFileName)) return false;
+        string local = ExternalSongLibrary.ToLocalPath(chartFileName) ?? chartFileName;
+        return string.Equals(SafeFullPath(local), localFullPath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string SafeFullPath(string path)
+    {
+        try { return Path.GetFullPath(path); }
+        catch (Exception) { return path; }
+    }
+
+    /// <summary>
     /// Builds the analysis for one chart, spreading the work over frames.  Safe to
     /// start again for a chart already cached: it completes immediately.
     /// </summary>

@@ -429,6 +429,7 @@ public partial class SimpleCarouselSettings
         SettingDiagramGraphic.Motif.Books,       // 65 連結外部曲庫
         SettingDiagramGraphic.Motif.Piano,       // 66 鋼琴空間感
         SettingDiagramGraphic.Motif.Pedal,       // 67 琴弦共鳴（踏板下才有）
+        SettingDiagramGraphic.Motif.Books,       // 68 開發者選項
     };
 
     /// <summary>
