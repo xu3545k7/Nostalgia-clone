@@ -84,13 +84,34 @@ public class MIDIInputManager : MonoBehaviour
 
     private bool wasPollingMidi;
     private bool midiCallbacksSubscribed;
+
+    /// <summary>上一次看到的「開啟中的輸入裝置」數量，-2 表示還沒看過。</summary>
+    private int lastOpenDeviceCount = -2;
+    private float nextDeviceCheck;
+    /// <summary>頭幾下 note-on 連同判決一起印出來，之後安靜。</summary>
+    private int rawNoteOnsLogged;
+    private const int RawNoteOnLogLimit = 8;
     private bool timingSourceLogged;
+    private bool drainFailureLogged;
     private InputModeType lastInputMode = InputModeType.Keyboard;
     private static long inputEventSequence;
 
+    /// <summary>
+    /// 單例。**只讓位給活著的那一份。**
+    /// </summary>
+    /// <remarks>
+    /// 場景裡那一份掛在 <c>GameplayRoot</c> 底下，而選曲畫面把那個 root 整個關掉。
+    /// 關著的時候它的 <c>Update</c> 不跑（沒人抽 MidiJack 的佇列）、<c>OnDisable</c>
+    /// 還把原生回呼退訂掉了 —— 它不是 null，是**死的**。
+    ///
+    /// 舊版只比 <c>Instance != null</c>：那份死的一旦佔著 <c>Instance</c>，後來要接手
+    /// 的那一份會在這裡把自己 <c>Destroy</c> 掉，於是整個選曲畫面永遠沒有 MIDI。
+    /// 比 <c>isActiveAndEnabled</c> 才是問對問題：讓位的理由是「已經有人在做事」，
+    /// 不是「已經有人佔著位子」。
+    /// </remarks>
     private void Awake()
     {
-        if (Instance != null && Instance != this)
+        if (Instance != null && Instance != this && Instance.isActiveAndEnabled)
         {
             Destroy(this);
             return;
@@ -117,6 +138,7 @@ public class MIDIInputManager : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("midiIn");
         InputModeType inputMode = SettingsManager.Instance != null
             ? SettingsManager.Instance.InputMode
             : InputModeType.Keyboard;
@@ -145,7 +167,42 @@ public class MIDIInputManager : MonoBehaviour
         {
             MidiMaster.GetKey(0);
         }
-        catch { }
+        catch (System.Exception e)
+        {
+            if (!drainFailureLogged)
+            {
+                drainFailureLogged = true;
+                Debug.LogError("[MIDI] 抽 MidiJack 佇列失敗：" + e.Message);
+            }
+        }
+
+        // 裝置層的能見度。整條路只有這一段是沉默的 —— 琴插了沒、開成功沒、是不是
+        // 被別的程式佔走了，原本在畫面上和記錄裡都看不出來，於是「琴沒反應」永遠
+        // 只能從最下游開始猜。數字一變就印一行，這個問題就有了第一個答案。
+        if (Time.unscaledTime >= nextDeviceCheck)
+        {
+            nextDeviceCheck = Time.unscaledTime + 1f;
+            int open = MidiJack.MidiDriver.OpenDeviceCount;
+            if (open != lastOpenDeviceCount)
+            {
+                lastOpenDeviceCount = open;
+                if (open <= 0)
+                {
+                    Debug.LogWarning("[MIDI Device] 開啟中的輸入裝置 0 個 —— 琴沒插、" +
+                        "或連接埠被另一個程式獨佔（Windows 的 MIDI 輸入是獨佔的）。");
+                }
+                else
+                {
+                    var names = new System.Text.StringBuilder();
+                    for (int i = 0; i < open; i++)
+                    {
+                        if (i > 0) names.Append(", ");
+                        names.Append(MidiJack.MidiDriver.OpenDeviceName(i));
+                    }
+                    Debug.Log($"[MIDI Device] 開啟中的輸入裝置 {open} 個：{names}");
+                }
+            }
+        }
 
         // 抽完佇列才放行：這一格新到的 note-on 有機會先揭穿還扣著的擦碰。
         FlushExpiredHeldNoteOns();
@@ -161,7 +218,13 @@ public class MIDIInputManager : MonoBehaviour
             MidiMaster.knobDelegate += HandleNativeKnob;
             midiCallbacksSubscribed = true;
         }
-        catch { midiCallbacksSubscribed = false; }
+        catch (System.Exception e)
+        {
+            // 這一個 catch 原本是空的。訂不上 MidiJack 的回呼等於整台琴不存在，
+            // 而那是最不該安靜發生的一件事。
+            midiCallbacksSubscribed = false;
+            Debug.LogError("[MIDI] 訂閱 MidiJack 回呼失敗：" + e.Message);
+        }
     }
 
     private void UnsubscribeMidiCallbacks()
@@ -207,8 +270,19 @@ public class MIDIInputManager : MonoBehaviour
         else sustainPedalChannels &= ~bit;
     }
 
+    /// <summary>
+    /// 這一下要不要理它。
+    /// </summary>
+    /// <remarks>
+    /// **只有掛名的那一份（<see cref="Instance"/>）做事。** 場景裡那一份住在
+    /// <c>GameplayRoot</c> 底下、會跟著畫面被關掉，所以選曲畫面會另外建一份常駐的；
+    /// 進遊戲時兩份都醒著，而兩份在 <c>OnEnable</c> 各自都訂了 MidiJack 的回呼。
+    /// 不擋的話同一個 note 會被兩套誤觸濾網各跑一次，<c>MistouchProbe</c> 的統計也會
+    /// 變成兩倍 —— 那些數字是拿來調誤觸參數的，翻倍等於全部要重測。
+    /// </remarks>
     private bool ShouldAcceptMidi()
     {
+        if (Instance != this) return false;
         var settings = SettingsManager.Instance;
         return settings != null && settings.InputMode != InputModeType.Keyboard;
     }
@@ -306,7 +380,27 @@ public class MIDIInputManager : MonoBehaviour
 
     private void HandleNativeNoteOn(MidiChannel channel, int note, float velocity)
     {
+        // 頭幾下照單全收地印出來，**在任何一道濾網之前**。原本第一個記錄點在三道
+        // 關卡之後（接受判定、力度地板、聲道），所以「完全沒反應」和「進來了但被
+        // 擋掉」在記錄上長得一模一樣 —— 兩者要修的地方卻完全不同。
+        if (rawNoteOnsLogged < RawNoteOnLogLimit)
+        {
+            rawNoteOnsLogged++;
+            Debug.Log($"[MIDI Raw] note={note} vel={velocity * 127f:0} ch={(int)channel} " +
+                $"accept={ShouldAcceptMidi()} instance={(Instance == this)} " +
+                $"key={MidiNoteToKeyMapper.GetKeyIndex(note)}");
+        }
+
         if (!ShouldAcceptMidi() || note < 0 || note >= MidiNoteCount || velocity <= 0f) return;
+
+        // 刷鍵校正畫面開著的時候，這一下只屬於它：還沒校正好的對應表查出來的道
+        // 本來就是錯的，不能拿去操作底下的畫面。放在力度地板前面 —— 刷鍵擦得很輕，
+        // 擦到也證明那顆鍵存在。
+        if (MidiSweepCalibrationOverlay.IsOpen)
+        {
+            MidiSweepCalibrationOverlay.Feed(note, true);
+            return;
+        }
 
         // 力度地板。鬆彈簧鍵盤的擦碰幾乎都落在很低的力度，這是最直接的一刀。
         var inputSettings = SettingsManager.Instance;
@@ -493,6 +587,7 @@ public class MIDIInputManager : MonoBehaviour
     private void HandleNativeNoteOff(MidiChannel channel, int note)
     {
         if (!ShouldAcceptMidi() || note < 0 || note >= MidiNoteCount) return;
+        if (MidiSweepCalibrationOverlay.IsOpen) MidiSweepCalibrationOverlay.Feed(note, false);
 
         int channelIndex = GetChannelIndex(channel);
         if (channelIndex < 0) return;

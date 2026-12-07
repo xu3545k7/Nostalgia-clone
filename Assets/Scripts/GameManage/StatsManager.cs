@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using UnityEngine;
 using Judgment;
 
@@ -11,7 +12,7 @@ public class StatsManager : MonoBehaviour
         {
             if (_instance == null)
             {
-                var existing = FindFirstObjectByType<StatsManager>();
+                var existing = FindAnyObjectByType<StatsManager>();
                 if (existing != null) _instance = existing;
                 else
                 {
@@ -66,7 +67,7 @@ public class StatsManager : MonoBehaviour
     private readonly int[] rawTimingOffsetHistogram = new int[RawOffsetHistogramBins];
 
     [Header("Long-note scoring")]
-    [SerializeField, Range(0f, 1f), Tooltip("Score value of one sustain tick (a hold's per-beat tick, or a Trill slot after its head) relative to an ordinary note. Combo and judgment tallies are NOT affected — only the share of the 1,000,000 that long notes claim. 1 = the old length-proportional behaviour.")]
+    [SerializeField, Range(0f, 1f), Tooltip("How much one sustain tick (a hold's per-beat tick, or a Trill slot after its head) counts WITHIN its own note, relative to that note's head. It no longer changes what the note is worth in TOTAL — that is fixed by the official type weight (NoteWeightHold / NoteWeightTrill) — only how the note spreads its share over its own ticks.")]
     private float sustainTickScoreWeight = 0.25f;
 
     private const int MaxScoreValue = 1_000_000;
@@ -85,6 +86,44 @@ public class StatsManager : MonoBehaviour
 
     private decimal SustainTickWeight => (decimal)Mathf.Clamp01(sustainTickScoreWeight);
 
+    // ——— 官方的分數比重（PAN-001-2024102200_extracted/README.md §8.2）———
+    //
+    // 本家的分數是兩張表相乘：**等級價值**（SuperJust 100%／Just 70%／
+    // Good 50%，Near 和 Miss 都是 0；見 GetScoreWeight）和**種類權重**。
+    //
+    // 種類權重是一顆音符的**總份量**，和它有多長無關 —— 本家把長押、
+    // 顫音各當成「一個項目拿一個 rate」，不是逐拍累加。clone 還是逐拍發
+    // 判定（連段要跟著跳、特效要跟著閃），所以這裡的做法是把官方的總份量
+    // **分配**到那一顆音符的各次判定上：分配比例沿用原本的
+    // 頭 1 : 尾 1 : 每拍 sustainTickScoreWeight，只把整顆的總和換成官方的值。
+    // 換算係數就是 <see cref="NoteWeightScale"/>。
+    //
+    // 拍子線官方權重 0；clone 的拍線來自 beat_timings，從來不產生判定，
+    // 所以沒有對應的常數。
+    private const decimal NoteWeightNormal = 2m;    // 普通
+    private const decimal NoteWeightHold = 8m;      // 長押
+    private const decimal NoteWeightSlide = 1m;     // 滑奏（每一格是一顆音符）
+    private const decimal NoteWeightTrill = 10m;    // 顫音
+
+    /// <summary>斷奏：本家沒有這一種音符，也就沒有官方權重可抄。</summary>
+    /// <remarks>
+    /// 維持它原本的相對價值（兩顆普通音符 —— 它本來就是頭、尾各一次
+    /// 判定），不要趁這次改動順手調一個本來就沒有官方答案的數字。
+    /// </remarks>
+    private const decimal NoteWeightStaccato = NoteWeightNormal * 2m;
+
+    /// <summary>
+    /// 每一顆音符的換算係數（官方種類權重 ÷ 原始份量總和）。
+    /// </summary>
+    /// <remarks>
+    /// 一定要快取，不能在判定的當下重算：原始份量裡「每拍加分有幾次」
+    /// 來自 <see cref="HoldJudgment.ComputeExtraInfo"/>，而它讀的是當下的譜面與 BPM。
+    /// 分母（期望總份量）和分子（實際拿到的份量）若各自算一次，只要有一顆
+    /// 對不上，全 Perfect 就落不到剛好 1,000,000。
+    /// </remarks>
+    private readonly Dictionary<NoteData, decimal> noteWeightScale =
+        new Dictionary<NoteData, decimal>();
+
     // 新手教學的示範段：判定照常跑（聲音、特效、音符消失），但不留下任何統計。
     // 用計數不用布林：示範音符的判定可能巢狀進另一顆的處理裡。
     private int muteDepth;
@@ -98,7 +137,13 @@ public class StatsManager : MonoBehaviour
 
     public void Increment(JudgmentResult res)
     {
-        IncrementMany(res, 1, 1m);
+        IncrementMany(res, 1, 1m, null);
+    }
+
+    /// <summary>帶著音符記一筆 —— 種類權重要靠它才算得出來。</summary>
+    public void Increment(JudgmentResult res, NoteData note)
+    {
+        IncrementMany(res, 1, 1m, note);
     }
 
     /// <summary>
@@ -107,7 +152,13 @@ public class StatsManager : MonoBehaviour
     /// </summary>
     public void Increment(JudgmentResult res, bool isSustainTick)
     {
-        IncrementMany(res, 1, isSustainTick ? SustainTickWeight : 1m);
+        IncrementMany(res, 1, isSustainTick ? SustainTickWeight : 1m, null);
+    }
+
+    /// <inheritdoc cref="Increment(JudgmentResult, bool)"/>
+    public void Increment(JudgmentResult res, bool isSustainTick, NoteData note)
+    {
+        IncrementMany(res, 1, isSustainTick ? SustainTickWeight : 1m, note);
     }
 
     /// <summary>
@@ -120,18 +171,34 @@ public class StatsManager : MonoBehaviour
     /// 「這一項的份量」，不是判定本身，所以連段、判定統計、fast/late 全部
     /// 不受影響，滿分依然是 1,000,000。
     /// </remarks>
-    public void Increment(JudgmentResult res, bool isSustainTick, decimal itemWeightScale)
+    public void Increment(JudgmentResult res, bool isSustainTick, decimal itemWeightScale,
+        NoteData note = null)
     {
         if (itemWeightScale < 0m) itemWeightScale = 0m;
-        IncrementMany(res, 1, (isSustainTick ? SustainTickWeight : 1m) * itemWeightScale);
+        IncrementMany(res, 1, (isSustainTick ? SustainTickWeight : 1m) * itemWeightScale, note);
     }
 
     public void IncrementMany(JudgmentResult res, int count)
     {
-        IncrementMany(res, count, 1m);
+        IncrementMany(res, count, 1m, null);
     }
 
-    public void IncrementMany(JudgmentResult res, int count, decimal itemWeight)
+    /// <summary>
+    /// 一次記下同一顆長音上好幾個沒發出來的加分（長押被放掉、顫音斷
+    /// 掉時的補判）。
+    /// </summary>
+    /// <remarks>
+    /// 這些是長音加分，不是獨立的一擊。原本這條路徑用的是預設份量 1，而
+    /// 真的被按到的加分只有 <see cref="SustainTickWeight"/>（0.25）—— 於是「長押
+    /// 放掉」每一格補判拿到的份量是按好的四倍，放掉反而比按完值錢。
+    /// </remarks>
+    public void IncrementManyTicks(JudgmentResult res, int count, NoteData note)
+    {
+        IncrementMany(res, count, SustainTickWeight, note);
+    }
+
+    public void IncrementMany(JudgmentResult res, int count, decimal itemWeight,
+        NoteData note = null)
     {
         if (count <= 0 || Muted) return;
         if (itemWeight < 0m) itemWeight = 0m;
@@ -162,7 +229,7 @@ public class StatsManager : MonoBehaviour
 
             totalJudgments += count;
 
-            decimal weight = GetScoreWeight(res) * itemWeight;
+            decimal weight = GetScoreWeight(res) * itemWeight * NoteWeightScale(note);
             if (weight < 0m) weight = 0m;
             accumulatedScoreWeight += weight * count;
 
@@ -586,17 +653,7 @@ public class StatsManager : MonoBehaviour
 
         int expected = 0;
         decimal expectedWeight = 0m;
-        decimal sustain = SustainTickWeight;
-        // Determine BPM to compute eighth-note duration (ms). Prefer chart header, fallback to Conductor if available.
-        float bpm = 120f;
-        try
-        {
-            if (chart.first_bpm > 0f) bpm = chart.first_bpm;
-            else if (GameManager.Instance != null && GameManager.Instance.Conductor != null) bpm = GameManager.Instance.Conductor.bpm;
-        }
-        catch { }
-
-        float eighthMs = Mathf.Max(1f, 30000f / Mathf.Max(0.0001f, bpm));
+        noteWeightScale.Clear();
 
         if (chart.notes != null)
         {
@@ -606,61 +663,102 @@ public class StatsManager : MonoBehaviour
                 if (note == null) continue;
                 // 教學示範段自己彈、不計分，滿分只算玩家要打的那些。
                 if (note.tutorialDemo) continue;
-                bool isTrill = note.note_type == 64 ||
-                    string.Equals(note.type, "trill", StringComparison.OrdinalIgnoreCase);
-                if (isTrill)
-                {
-                    // Trill is not one aggregate judgment: every 0.125-second
-                    // input window contributes one result to score/achievement.
-                    int trillTicks = Mathf.Max(1,
-                        Mathf.CeilToInt(Mathf.Max(1f, note.endTime - note.startTime) / 125f));
-                    expected += trillTicks;
-                    // Slot 0 is the real head judgment (JudgmentManager awards it via
-                    // the protected head payload, not AwardTrillTick), so it keeps full
-                    // weight; every later slot is a sustain tick.
-                    expectedWeight += 1m + (trillTicks - 1) * sustain;
-                    continue;
-                }
-                expected++; // head (or single judgment)
-                expectedWeight += 1m;
-                if (CountsAsDualJudgment(note))
-                {
-                    expected++; // tail / dual count
-                    expectedWeight += 1m;
-                }
 
-                // Only a genuine HOLD (note_type 2 / type "hold") generates per-beat extra judgments.
-                // A STACCATO (note_type 3 / type "staccato"/"stac") is head+tail only: a correctly
-                // played staccato is released immediately and never awards extras at runtime, so
-                // counting length-based extras here left a full-Perfect run unable to reach max score.
-                try
-                {
-                    bool holdWithExtras = false;
-                    if (!string.IsNullOrEmpty(note.type))
-                    {
-                        if (string.Equals(note.type, "hold", StringComparison.OrdinalIgnoreCase)) holdWithExtras = true;
-                        else if (int.TryParse(note.type, out int parsed) && parsed == 2) holdWithExtras = true;
-                    }
-                    if (!holdWithExtras && note.note_type == 2) holdWithExtras = true;
-
-                    if (holdWithExtras)
-                    {
-                        try
-                        {
-                            var info = HoldJudgment.ComputeExtraInfo(note, null);
-                            expected += info.maxExtra;
-                            // Head and tail above already claimed full weight; the
-                            // length-driven ticks are what gets discounted.
-                            expectedWeight += info.maxExtra * sustain;
-                        }
-                        catch { }
-                    }
-                }
-                catch { }
+                DescribeNote(note, out int events, out decimal rawWeight);
+                decimal official = OfficialNoteWeight(note);
+                noteWeightScale[note] = rawWeight > 0m ? official / rawWeight : 1m;
+                expected += events;
+                // 整顆的份量就是官方的種類權重。執行期每一次判定都會乘上
+                // 剛剛存下的係數，所以分子與分母是同一個算法算出來的，全 Perfect
+                // 必然落在 1,000,000。
+                expectedWeight += official;
             }
         }
 
         ConfigureExpectedJudgments(expected, expectedWeight);
+    }
+
+    /// <summary>
+    /// 一顆音符會產生幾次判定（<paramref name="events"/>），以及那些判定的
+    /// 原始份量總和（<paramref name="rawWeight"/>：頭 1、尾 1、每拍
+    /// <see cref="SustainTickWeight"/>）。
+    /// </summary>
+    private void DescribeNote(NoteData note, out int events, out decimal rawWeight)
+    {
+        events = 0;
+        rawWeight = 0m;
+        if (note == null) return;
+        decimal sustain = SustainTickWeight;
+
+        if (IsTrillNote(note))
+        {
+            // Trill is not one aggregate judgment: every 0.125-second
+            // input window contributes one result to score/achievement.
+            int trillTicks = Mathf.Max(1,
+                Mathf.CeilToInt(Mathf.Max(1f, note.endTime - note.startTime) / 125f));
+            events = trillTicks;
+            // Slot 0 is the real head judgment (JudgmentManager awards it via
+            // the protected head payload, not AwardTrillTick), so it keeps full
+            // weight; every later slot is a sustain tick.
+            rawWeight = 1m + (trillTicks - 1) * sustain;
+            return;
+        }
+
+        events = 1;        // head (or single judgment)
+        rawWeight = 1m;
+        if (CountsAsDualJudgment(note))
+        {
+            events++;      // tail / dual count
+            rawWeight += 1m;
+        }
+
+        // Only a genuine HOLD (note_type 2 / type "hold") generates per-beat extra judgments.
+        // A STACCATO (note_type 3 / type "staccato"/"stac") is head+tail only: a correctly
+        // played staccato is released immediately and never awards extras at runtime, so
+        // counting length-based extras here left a full-Perfect run unable to reach max score.
+        if (!IsHoldNote(note)) return;
+        try
+        {
+            var info = HoldJudgment.ComputeExtraInfo(note, null);
+            events += info.maxExtra;
+            // Head and tail above already claimed full weight; the
+            // length-driven ticks are what gets discounted.
+            rawWeight += info.maxExtra * sustain;
+        }
+        catch { }
+    }
+
+    /// <summary>這一種音符整顆值多少份量（官方種類權重）。</summary>
+    private static decimal OfficialNoteWeight(NoteData note)
+    {
+        if (note == null) return NoteWeightNormal;
+        if (IsTrillNote(note)) return NoteWeightTrill;
+        if (IsStaccatoNote(note)) return NoteWeightStaccato;
+        if (IsHoldNote(note)) return NoteWeightHold;
+        if (IsSlideNote(note)) return NoteWeightSlide;
+        return NoteWeightNormal;
+    }
+
+    /// <summary>
+    /// 這顆音符的每一次判定要乘上的係數，說明見
+    /// <see cref="NoteWeightNormal"/> 那一段。
+    /// </summary>
+    public decimal NoteWeightScale(NoteData note)
+    {
+        if (note == null) return 1m;
+        if (noteWeightScale.TryGetValue(note, out decimal cached)) return cached;
+        // 譜面沒有被登錄過（教學示範、測試、或沒有呼叫
+        // ConfigureExpectedJudgments 的路徑）時現算一次再快取。
+        DescribeNote(note, out _, out decimal rawWeight);
+        decimal scale = rawWeight > 0m ? OfficialNoteWeight(note) / rawWeight : 1m;
+        noteWeightScale[note] = scale;
+        return scale;
+    }
+
+    /// <summary>沒有單例就回 1，而且不會因為查一個係數就把單例建出來。</summary>
+    public static decimal ScaleFor(NoteData note)
+    {
+        return _instance != null ? _instance.NoteWeightScale(note) : 1m;
     }
 
     /// <summary>
@@ -701,14 +799,25 @@ public class StatsManager : MonoBehaviour
         catch { return 0m; }
     }
 
+    /// <summary>
+    /// 等級價值，照本家（README §8.2）：SuperJust 100%、Just 70%、Good 50%、
+    /// Near 和 Miss 都是 0。
+    /// </summary>
+    /// <remarks>
+    /// Great（就是本家的 Just）原本寫 0.9。差 0.2 聽起來不多，但那是「每一顆
+    /// 打成 Great 的音符」都多拿 20%：一首全 Great 的譜在本家是 70 萬（剛好過關），
+    /// 在這裡則是 90 萬。
+    ///
+    /// clone 沒有 Near 這一級（按到隔壁鍵就是沒按到），所以表上只有三個。
+    /// </remarks>
     private static decimal GetScoreWeight(JudgmentResult result)
     {
         switch (result)
         {
-            case JudgmentResult.Perfect:
+            case JudgmentResult.Perfect:   // 本家的 SuperJust
                 return 1m;
-            case JudgmentResult.Great:
-                return 0.9m;
+            case JudgmentResult.Great:     // 本家的 Just
+                return 0.7m;
             case JudgmentResult.Good:
                 return 0.5m;
             case JudgmentResult.Miss:
@@ -717,6 +826,33 @@ public class StatsManager : MonoBehaviour
                 return 0m;
         }
     }
+
+    private static bool TypeTextIs(NoteData note, string name)
+    {
+        return note != null && !string.IsNullOrEmpty(note.type) &&
+            string.Equals(note.type, name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>音符種類的數字識別：note_type，或者 type 欄裡寫的數字字串。</summary>
+    private static bool TypeNumberIs(NoteData note, int value)
+    {
+        if (note == null) return false;
+        if (note.note_type == value) return true;
+        return !string.IsNullOrEmpty(note.type) &&
+            int.TryParse(note.type, out int parsed) && parsed == value;
+    }
+
+    private static bool IsTrillNote(NoteData note)
+        => TypeNumberIs(note, 64) || TypeTextIs(note, "trill");
+
+    private static bool IsSlideNote(NoteData note)
+        => TypeNumberIs(note, 4) || TypeTextIs(note, "slide");
+
+    private static bool IsStaccatoNote(NoteData note)
+        => TypeNumberIs(note, 3) || TypeTextIs(note, "staccato") || TypeTextIs(note, "stac");
+
+    private static bool IsHoldNote(NoteData note)
+        => TypeNumberIs(note, 2) || TypeTextIs(note, "hold");
 
     private static bool CountsAsDualJudgment(NoteData note)
     {

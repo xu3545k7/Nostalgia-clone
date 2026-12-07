@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -142,6 +142,139 @@ public static class SettingsUiKit
         return Store(key, texture, 24);
     }
 
+    /// <summary>
+    /// 柔邊貼圖的內縮：形狀的邊離貼圖邊緣幾個畫素，也就是柔邊最寬能有多寬。
+    /// </summary>
+    public const float SoftInset = 16f;
+
+    /// <summary>
+    /// 實心的柔邊光團：光池、餘光、投影都用它。
+    /// </summary>
+    /// <remarks>
+    /// 和 <see cref="GlowSprite"/> 同一個形狀，差別只在裡面是**填滿**的。光暈掛在
+    /// 自己照亮的那顆按鈕底下，所以中間要挖空；這一張是擺在東西**後面**的，中間
+    /// 挖空的話，一塊不透明的東西背後就會出現一圈甜甜圈。
+    /// </remarks>
+    public static Sprite SoftBlobSprite()
+    {
+        const string key = "SoftBlob";
+        if (Cache.TryGetValue(key, out Sprite cached) && cached != null) return cached;
+
+        const int size = 64;
+        const float radius = 10f;
+        const float sigma = 5.5f;
+        var texture = NewTexture(key, size);
+        var pixels = new Color[size * size];
+        float half = size * 0.5f;
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float d = RoundedDistance(x + 0.5f - half, y + 0.5f - half, half - SoftInset, radius);
+                float a = d <= 0f ? 1f : Mathf.Exp(-(d * d) / (2f * sigma * sigma));
+                pixels[y * size + x] = new Color(1f, 1f, 1f, a);
+            }
+        }
+        texture.SetPixels(pixels);
+        texture.Apply(false, false);
+        return Store(key, texture, 24);
+    }
+
+    /// <summary>
+    /// 從中央往兩側收乾的橫向漸層：沒有邊的一條帶子。
+    /// </summary>
+    /// <remarks>
+    /// <see cref="RuleSprite"/> 是反過來的（中間實、兩端淡出一小段），那是一條線；
+    /// 這一張整條都在變，用來畫訂口的暗、桌面的壓痕這種「越遠越沒有」的東西。
+    ///
+    /// 用餘弦而不是線性：線性的漸層在它結束的那個位置會留下一條看得見的折線 ——
+    /// 眼睛對亮度的**斜率**變化比對亮度本身敏感。餘弦兩端的斜率都是 0。
+    /// </remarks>
+    public static Sprite AxisFalloffSprite()
+    {
+        const string key = "AxisFalloff";
+        if (Cache.TryGetValue(key, out Sprite cached) && cached != null) return cached;
+
+        const int width = 256;
+        const int height = 4;
+        var texture = new Texture2D(width, height, TextureFormat.RGBA32, false)
+        {
+            name = key,
+            hideFlags = HideFlags.HideAndDontSave,
+            wrapMode = TextureWrapMode.Clamp,
+            filterMode = FilterMode.Bilinear,
+        };
+        var pixels = new Color[width * height];
+        for (int x = 0; x < width; x++)
+        {
+            float t = Mathf.Clamp01(Mathf.Abs((x + 0.5f) / width - 0.5f) * 2f);
+            float a = Mathf.Pow(0.5f + 0.5f * Mathf.Cos(Mathf.PI * t), 2f);
+            for (int y = 0; y < height; y++)
+                pixels[y * width + x] = new Color(1f, 1f, 1f, a);
+        }
+        texture.SetPixels(pixels);
+        texture.Apply(false, false);
+        var sprite = Sprite.Create(texture, new Rect(0f, 0f, width, height),
+            new Vector2(0.5f, 0.5f), 100f);
+        sprite.name = key;
+        Cache[key] = sprite;
+        return sprite;
+    }
+
+    /// <summary>
+    /// 有柔邊的菱形。
+    /// </summary>
+    /// <remarks>
+    /// uGUI 沒有抗鋸齒，所以「把一塊方形的圖轉 45 度」得到的是四條階梯 —— 而這種
+    /// 裝飾點通常只有十個畫素大，階梯就是它的全部。畫進貼圖裡，邊緣的過渡是採樣
+    /// 出來的，轉不轉就都不重要了。
+    /// </remarks>
+    public static Sprite DiamondSprite()
+    {
+        const string key = "Diamond";
+        if (Cache.TryGetValue(key, out Sprite cached) && cached != null) return cached;
+
+        const int size = 32;
+        var texture = NewTexture(key, size);
+        var pixels = new Color[size * size];
+        float half = size * 0.5f;
+        float reach = half - 1f;
+        float feather = 1.6f / reach;
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float d = (Mathf.Abs(x + 0.5f - half) + Mathf.Abs(y + 0.5f - half)) / reach;
+                float s = Mathf.Clamp01((1f - d) / feather);
+                pixels[y * size + x] = new Color(1f, 1f, 1f, s * s * (3f - 2f * s));
+            }
+        }
+        texture.SetPixels(pixels);
+        texture.Apply(false, false);
+        return Store(key, texture, 0);
+    }
+
+    /// <summary>
+    /// 套上一張九宮格柔邊貼圖，並且把柔邊調成 <paramref name="softness"/> 個版面單位寬。
+    /// </summary>
+    /// <remarks>
+    /// 九宮格的邊框是**貼圖裡的畫素數**，中間拉開多少都不會把它拉長 —— 這正是同
+    /// 一張 64x64 可以同時當 400 寬的相框陰影和 1900 寬的書本陰影的原因。要讓柔邊
+    /// 變寬變窄只能等比縮放整組邊框，也就是 <c>pixelsPerUnitMultiplier</c>。
+    ///
+    /// 呼叫端要記得：形狀的邊落在 rect 往內縮 <paramref name="softness"/> 的地方。
+    /// 想讓影子對齊一個 S 大的東西，rect 就要給 S + 2 x softness。
+    /// </remarks>
+    public static void ApplySoftEdge(Image image, Sprite sprite, float softness)
+    {
+        if (image == null || sprite == null) return;
+        image.sprite = sprite;
+        image.type = Image.Type.Sliced;
+        image.fillCenter = true;
+        image.pixelsPerUnitMultiplier = SoftInset / Mathf.Max(1f, softness);
+        image.raycastTarget = false;
+    }
+
     /// <summary>橫向的細線，兩端淡出（centre）或只往右淡出（left）。</summary>
     public static Sprite RuleSprite(bool fadeBothEnds)
     {
@@ -202,6 +335,41 @@ public static class SettingsUiKit
         Cache[key] = sprite;
         return sprite;
     }
+
+    /// <summary>
+    /// 純白的圓角九宮格。顏色交給呼叫端的 <c>Image.color</c>。
+    /// </summary>
+    /// <remarks>
+    /// **為什麼需要一個通用的。** 這個工具箱裡每一張圓角貼圖都綁了自己的漸層、邊光和
+    /// 內線 —— 那是為按鈕和卡片調的，拿來當一條進度槽或一塊很淡的底色會多出一圈不該
+    /// 有的高光。這一張只有形狀：面是純白、沒有邊光、沒有內線，染什麼色就是什麼色。
+    ///
+    /// <paramref name="radius"/> 等於邊長的一半時就是一個圓 —— 圓點不必另外做一張。
+    ///
+    /// border 跟著半徑走：九宮格兩側的 border 相加不能超過元件的短邊，固定值會讓小
+    /// 元件的四個角互相吃掉。
+    /// </remarks>
+    public static Sprite PlainRoundedSprite(float radius = 10f)
+    {
+        int size = Mathf.Clamp(Mathf.CeilToInt(radius * 4f), 24, 128);
+        float r = Mathf.Clamp(radius, 1f, size * 0.5f);
+        int border = Mathf.Clamp(Mathf.CeilToInt(r) + 1, 2, size / 2 - 1);
+        return Rounded($"PlainRounded{size}_{r:0.##}", size, r, border,
+            Color.white, Color.white, 0f, Color.clear, Color.clear, 0f, Color.clear, 0f);
+    }
+
+    /// <summary>練習室的紙面：圓角、反鋸齒、上亮下暗的漫射。</summary>
+    /// <remarks>
+    /// border 是 12 不是更大 —— 九宮格兩側的 border 相加不能超過元件的短邊，而這
+    /// 個畫面最小的元件是 34×34 的箭頭鈕（12+12 = 24 < 34）。
+    ///
+    /// 面幾乎是白的（0.93–0.985），因為顏色是呼叫端用 tint 給的；上下那點差是漫射
+    /// 的明暗。上緣不給滿 1.0 是為了留給 hover：按鈕底色壓暗 8% 再乘回來，滿 1.0
+    /// 會在上緣被夾掉，hover 在卡片上半部就消失了。
+    /// </remarks>
+    public static Sprite PracticePaperSprite() => Rounded("PracticePaper", 64, 10f, 12,
+        new Color(0.985f, 0.985f, 0.985f, 1f), new Color(0.930f, 0.920f, 0.898f, 1f),
+        0f, Color.clear, Color.clear, 0f, Color.clear, 0f);
 
     /// <summary>
     /// 圓角矩形的九宮格貼圖：上下漸層的面、受光方向決定亮暗的邊、內側一道線。
@@ -306,6 +474,41 @@ public static class SettingsUiKit
     // 物件
     // ------------------------------------------------------------------
 
+    /// <summary>
+    /// 把 <paramref name="plate"/> 裁成圓角，回傳裡面那層 —— 面和字都放進回傳的這一層。
+    /// </summary>
+    /// <remarks>
+    /// **為什麼用遮罩，不是疊一塊圓角的色上去。** 這些牌子的面是**有貼圖的**（皮、木、
+    /// 紙），疊一塊平色圓角會把整片紋理蓋掉，四個角是圓了但面變成死的色塊。遮罩只動
+    /// 形狀，紋理原樣留著。
+    ///
+    /// 遮罩圖本身不畫（<c>showMaskGraphic = false</c>）：它只負責形狀，顏色是裡面那層
+    /// 的事。
+    /// </remarks>
+    public static RectTransform RoundCorners(RectTransform plate, float radius)
+    {
+        if (plate == null) return null;
+        Image shape = plate.GetComponent<Image>();
+        if (shape == null) shape = plate.gameObject.AddComponent<Image>();
+        shape.sprite = PlainRoundedSprite(radius);
+        shape.type = Image.Type.Sliced;
+        shape.pixelsPerUnitMultiplier = 1f;
+        shape.color = Color.white;
+
+        Mask mask = plate.GetComponent<Mask>();
+        if (mask == null) mask = plate.gameObject.AddComponent<Mask>();
+        mask.showMaskGraphic = false;
+
+        var inner = new GameObject("Inside", typeof(RectTransform));
+        inner.layer = plate.gameObject.layer;
+        var rect = inner.GetComponent<RectTransform>();
+        rect.SetParent(plate, false);
+        rect.anchorMin = Vector2.zero;
+        rect.anchorMax = Vector2.one;
+        rect.offsetMin = rect.offsetMax = Vector2.zero;
+        return rect;
+    }
+
     public static RectTransform CreateRect(string name, Transform parent)
     {
         var go = new GameObject(name, typeof(RectTransform));
@@ -333,6 +536,31 @@ public static class SettingsUiKit
         rect.pivot = pivot;
         rect.anchoredPosition = position;
         rect.sizeDelta = size;
+    }
+
+    /// <summary>
+    /// Grows what a button catches without growing what it looks like.
+    /// </summary>
+    /// <remarks>
+    /// 手指的落點是一個直徑七八公釐的圓，不是一個點。但把按鈕**畫**大會把整列撐
+    /// 開，而且一排大方塊比小方塊更難讀 —— 「看得見的大小」和「按得到的大小」本
+    /// 來就是兩件事，uGUI 只是沒有分開來讓人設定。
+    ///
+    /// 做法是在按鈕底下墊一張完全透明、比本體大一圈的圖。事件系統會從被打中的那
+    /// 一張往上找處理者，找到的就是按鈕自己，所以不必多接任何一條線。
+    ///
+    /// 擴出去的那一圈不能大到和隔壁重疊：這裡的加減鈕中間隔著數值（220 單位以
+    /// 上），擴 12 單位離得遠得很。
+    /// </remarks>
+    public static void ExpandHitArea(Component target, float padX, float padY)
+    {
+        if (target == null || (padX <= 0f && padY <= 0f)) return;
+        var host = target.transform as RectTransform;
+        if (host == null) return;
+        RectTransform pad = CreateRect("TouchPad", host);
+        Stretch(pad, -padX, -padY, -padX, -padY);
+        AddImage(pad.gameObject, null, new Color(0f, 0f, 0f, 0f), true);
+        pad.SetAsFirstSibling();
     }
 
     public static Image AddImage(GameObject target, Sprite sprite, Color colour, bool raycast)
@@ -465,7 +693,15 @@ public static class SettingsUiKit
 [RequireComponent(typeof(CanvasRenderer))]
 public sealed class SettingsGlyph : MaskableGraphic
 {
-    public enum Shape { Minus, Plus, ChevronLeft, ChevronRight, Back, Play, Diamond, Sliders }
+    /// <remarks>
+    /// 後半那六個是**設定大項**用的。六個大項的名字長得太像（音效設定／判定設定／
+    /// 顯示設定／系統設定……），差別只在第一個字；圖形先被看到，字才被讀到。
+    /// </remarks>
+    public enum Shape
+    {
+        Minus, Plus, ChevronLeft, ChevronRight, Back, Play, Diamond, Sliders,
+        Speaker, Judge, Track, Hourglass, Quaver, Gear
+    }
 
     [SerializeField] private Shape shape;
     [SerializeField] private float stroke = 2.6f;
@@ -529,6 +765,88 @@ public sealed class SettingsGlyph : MaskableGraphic
             case Shape.Diamond:
                 Quad(vh, c + new Vector2(0f, h), c + new Vector2(h, 0f), c + new Vector2(0f, -h), c + new Vector2(-h, 0f));
                 break;
+            case Shape.Speaker:
+            {
+                // 音箱、錐體、兩道波。
+                Quad(vh, c + new Vector2(-0.80f * h, -0.24f * h), c + new Vector2(-0.80f * h, 0.24f * h),
+                    c + new Vector2(-0.48f * h, 0.24f * h), c + new Vector2(-0.48f * h, -0.24f * h));
+                Quad(vh, c + new Vector2(-0.48f * h, -0.24f * h), c + new Vector2(-0.48f * h, 0.24f * h),
+                    c + new Vector2(-0.08f * h, 0.66f * h), c + new Vector2(-0.08f * h, -0.66f * h));
+                float wave = Mathf.Max(1.2f, w * 0.8f);
+                Line(vh, c + new Vector2(0.14f * h, -0.30f * h), c + new Vector2(0.32f * h, 0f), wave);
+                Line(vh, c + new Vector2(0.32f * h, 0f), c + new Vector2(0.14f * h, 0.30f * h), wave);
+                Line(vh, c + new Vector2(0.46f * h, -0.56f * h), c + new Vector2(0.74f * h, 0f), wave);
+                Line(vh, c + new Vector2(0.74f * h, 0f), c + new Vector2(0.46f * h, 0.56f * h), wave);
+                break;
+            }
+            case Shape.Judge:
+            {
+                // 一顆音符的尖端正落在判定線上。線底下不要有東西 —— 加了兩根短豎線
+                // 當「刻度」之後，整個圖案讀起來是一張桌子。
+                Line(vh, c + new Vector2(-0.86f * h, -0.34f * h), c + new Vector2(0.86f * h, -0.34f * h), w);
+                Quad(vh, c + new Vector2(0f, 0.70f * h), c + new Vector2(0.36f * h, 0.18f * h),
+                    c + new Vector2(0f, -0.34f * h), c + new Vector2(-0.36f * h, 0.18f * h));
+                break;
+            }
+            case Shape.Track:
+            {
+                // 往遠處收的兩條軌，中間三根橫檔。
+                //
+                // 橫檔的兩端**算在軌上**，不是自己訂一個寬度：隨便給寬度的話，靠上
+                // 那一根會穿出去，兩條斜線加一條橫線就讀成一個大寫 A。
+                const float Bottom = -0.72f;
+                const float Top = 0.74f;
+                const float Near = 0.86f;
+                const float Far = 0.34f;
+                Line(vh, c + new Vector2(-Near * h, Bottom * h), c + new Vector2(-Far * h, Top * h), w);
+                Line(vh, c + new Vector2(Near * h, Bottom * h), c + new Vector2(Far * h, Top * h), w);
+
+                float rung = Mathf.Max(1.2f, w * 0.75f);
+                float[] heights = { -0.40f, 0.05f, 0.50f };
+                for (int i = 0; i < heights.Length; i++)
+                {
+                    float t = (heights[i] - Bottom) / (Top - Bottom);
+                    float half = Mathf.Lerp(Near, Far, t) * h;
+                    Line(vh, c + new Vector2(-half, heights[i] * h),
+                        c + new Vector2(half, heights[i] * h), rung);
+                }
+                break;
+            }
+            case Shape.Hourglass:
+            {
+                Triangle(vh, c + new Vector2(-0.52f * h, 0.58f * h), c + new Vector2(0.52f * h, 0.58f * h), c);
+                Triangle(vh, c + new Vector2(-0.52f * h, -0.58f * h), c + new Vector2(0.52f * h, -0.58f * h), c);
+                Line(vh, c + new Vector2(-0.62f * h, 0.68f * h), c + new Vector2(0.62f * h, 0.68f * h), w);
+                Line(vh, c + new Vector2(-0.62f * h, -0.68f * h), c + new Vector2(0.62f * h, -0.68f * h), w);
+                break;
+            }
+            case Shape.Quaver:
+            {
+                Vector2 head = c + new Vector2(-0.24f * h, -0.40f * h);
+                Quad(vh, head + new Vector2(-0.38f * h, -0.08f * h), head + new Vector2(-0.30f * h, 0.22f * h),
+                    head + new Vector2(0.38f * h, 0.08f * h), head + new Vector2(0.30f * h, -0.22f * h));
+                Line(vh, c + new Vector2(0.30f * h, -0.32f * h), c + new Vector2(0.30f * h, 0.72f * h), w);
+                Line(vh, c + new Vector2(0.30f * h, 0.72f * h), c + new Vector2(0.78f * h, 0.36f * h),
+                    Mathf.Max(1.2f, w * 0.9f));
+                break;
+            }
+            case Shape.Gear:
+            {
+                // 八根齒加一圈十二邊的環。圓是用多邊形湊的 —— 這裡只有畫線段的工具，
+                // 而這個尺寸下十二邊已經看不出是多邊形。
+                const int teeth = 8;
+                // 齒要短而寬。細長的齒從小小的環上放射出去，那是一顆太陽不是齒輪。
+                float tooth = Mathf.Max(1.2f, w * 2.4f);
+                for (int i = 0; i < teeth; i++)
+                {
+                    float a = i * Mathf.PI * 2f / teeth;
+                    var dir = new Vector2(Mathf.Cos(a), Mathf.Sin(a));
+                    Line(vh, c + dir * (h * 0.58f), c + dir * (h * 0.90f), tooth);
+                }
+                Ring(vh, c, h * 0.58f, 12, Mathf.Max(1.2f, w * 0.95f));
+                Ring(vh, c, h * 0.22f, 8, Mathf.Max(1.2f, w * 0.8f));
+                break;
+            }
             case Shape.Sliders:
                 float[] knobs = { 0.68f, 0.30f, 0.56f };
                 for (int i = 0; i < knobs.Length; i++)
@@ -553,6 +871,18 @@ public sealed class SettingsGlyph : MaskableGraphic
         a -= dir * (width * 0.5f);
         b += dir * (width * 0.5f);
         Quad(vh, a - n, a + n, b + n, b - n);
+    }
+
+    /// <summary>用線段湊出來的圓。這個尺寸下十二邊就看不出是多邊形了。</summary>
+    private void Ring(VertexHelper vh, Vector2 centre, float radius, int sides, float width)
+    {
+        for (int i = 0; i < sides; i++)
+        {
+            float a0 = i * Mathf.PI * 2f / sides;
+            float a1 = (i + 1) * Mathf.PI * 2f / sides;
+            Line(vh, centre + new Vector2(Mathf.Cos(a0), Mathf.Sin(a0)) * radius,
+                centre + new Vector2(Mathf.Cos(a1), Mathf.Sin(a1)) * radius, width);
+        }
     }
 
     private void Quad(VertexHelper vh, Vector2 p0, Vector2 p1, Vector2 p2, Vector2 p3)

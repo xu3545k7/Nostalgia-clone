@@ -75,6 +75,13 @@ public class JudgmentManager : MonoBehaviour
             new System.Collections.Generic.Dictionary<NoteController, ActiveGestureState>();
         private readonly System.Collections.Generic.List<NoteController> gestureNotesScratch =
             new System.Collections.Generic.List<NoteController>();
+
+        /// <summary>
+        /// 目前活著的滑奏／顫音。<see cref="activeNotes"/> 的子集，由
+        /// <see cref="RegisterNote"/> 和 <see cref="UnregisterNote"/> 維護。
+        /// </summary>
+        private readonly System.Collections.Generic.HashSet<NoteController> activeGestureNotes =
+            new System.Collections.Generic.HashSet<NoteController>();
         private readonly System.Collections.Generic.Dictionary<int, NoteData> slideNotesByIndex =
             new System.Collections.Generic.Dictionary<int, NoteData>();
         private Chart indexedSlideChart;
@@ -117,7 +124,6 @@ public class JudgmentManager : MonoBehaviour
         private int    _lastHudFast   = -1;
         private int    _lastHudSlow   = -1;
         private bool   _lastHudWasSettingsPreview;
-        private string _lastHudAchStr = null;
         /// <summary>
         /// Two nearly simultaneous notes within this time window (ms) on overlapping lanes share one input;
         /// both are judged and the key is NOT consumed (Inspector-editable).
@@ -230,12 +236,6 @@ public class JudgmentManager : MonoBehaviour
         private readonly System.Collections.Generic.List<NoteController> toFinalizeScratch = new System.Collections.Generic.List<NoteController>();
         private readonly System.Collections.Generic.List<NoteController> toAutoFinalizeScratch = new System.Collections.Generic.List<NoteController>();
         private readonly System.Collections.Generic.Dictionary<NoteController, float> autoHeldNotes = new System.Collections.Generic.Dictionary<NoteController, float>();
-        // Throttle for the untracked-hold scan.
-        // Interval is derived from BPM (one eighth-note = 30000/BPM ms) so the scan fires
-        // at most once per hold-extra combo opportunity, not every frame.
-        private float _lastUntrackedHoldCheckMs = float.MinValue;
-        // Cached interval (ms); refreshed each time a scan fires so it tracks live BPM.
-        private float _untrackedHoldCheckIntervalMs = 250f; // safe fallback (BPM 120 eighth = 250ms)
         // Object pool for JudgmentPayload to eliminate per-judgment heap allocations.
         // With ProtectionEnabled=false all payloads are consumed synchronously, so it is safe
         // to return them at the end of ApplyJudgmentPayload.
@@ -279,6 +279,9 @@ public class JudgmentManager : MonoBehaviour
         private TMPro.TextMeshProUGUI comboTMP = null;
         [SerializeField]
         private TMPro.TextMeshProUGUI scoreTMP = null;
+
+        /// <summary>畫面上分數那一塊。別的 UI 要貼著分數排時拿這個當基準。</summary>
+        public RectTransform ScoreAnchor => scoreTMP != null ? scoreTMP.rectTransform : null;
         [SerializeField]
         private TMPro.TextMeshProUGUI achievementTMP = null;
         private Canvas classicalHudCanvas;
@@ -328,7 +331,6 @@ public class JudgmentManager : MonoBehaviour
             _lastHudFast   = -1;
             _lastHudSlow   = -1;
             _lastHudWasSettingsPreview = false;
-            _lastHudAchStr = null;
             _hudDirty      = true;
             _inputTimingPathLogged = false;
             _timedInputCount = 0;
@@ -611,7 +613,7 @@ public class JudgmentManager : MonoBehaviour
         public void ProcessButtonPress(int buttonId, float songPosOverride = float.NaN,
             long inputEventId = 0)
         {
-            long costStart = JudgeCostProbe.Begin();
+            long costStart = JudgeCostProbe.BeginPress();
             try
             {
                 bool hasOverride = !float.IsNaN(songPosOverride) && !float.IsInfinity(songPosOverride);
@@ -652,16 +654,20 @@ public class JudgmentManager : MonoBehaviour
                 if (_inputProtection.IsConsumed(buttonId, curFrame, inputEventId)) return;
                 RememberPressForMelody(buttonId, songPos);
                 CheckRecitalMistouch(buttonId, songPos);
+                JudgeCostProbe.Mark("pre");
                 // ─────────────────────────────────────────────────────────────────────
                 ProcessOverlappedJudgmentSuppressions(songPos);
+                JudgeCostProbe.Mark("suppress");
                 if (TryResumeActiveHold(buttonId, songPos, curFrame, inputEventId)) return;
                 if (TryRecoverMissedHold(buttonId, songPos, curFrame, inputEventId)) return;
+                JudgeCostProbe.Mark("hold");
                 var chatterExclusions = GetSpatialStopExcludedLanes(songPos);
                 if (_inputProtection.IsChatterBlocked(buttonId, songPos, chatterExclusions))
                 {
                     return;
                 }
                 NoteController gestureHead = RegisterGestureInput(buttonId, songPos);
+                JudgeCostProbe.Mark("gesture");
                 if (gestureHead != null)
                 {
                     if (!TryCoJudge(gestureHead, buttonId, songPos))
@@ -708,9 +714,11 @@ public class JudgmentManager : MonoBehaviour
                     }
                 }
                 catch { }
+                JudgeCostProbe.Mark("soft");
 
                 // Then continue normal single-note matching for non-soft notes
                 var c = FindBestNote(buttonId, songPos, goodMs);
+                JudgeCostProbe.Mark("find");
                 if (c == null)
                 {
                     if (TryRecoverMissedHold(buttonId, songPos, curFrame, inputEventId)) return;
@@ -982,6 +990,7 @@ public class JudgmentManager : MonoBehaviour
             float songPos = pressSongPos;
             if (countMatch) MistouchProbe.Matched();
             try { PianoKeysound.PlayJudgedNote(c, buttonId); } catch { }
+            JudgeCostProbe.Mark("sound");
             // 擦碰吸收本來也掛在 payload 上，於是同樣被押後。押後的吸收永遠來不及
             // ——擦到隔壁鍵的那一下照樣會響。配對成立的當下就吃掉它才有意義。
             try { ClaimNote(c.NoteData, buttonId, songPos, c.NoteData != null ? c.NoteData.startTime : songPos); } catch { }
@@ -1026,7 +1035,9 @@ public class JudgmentManager : MonoBehaviour
             payload.headTargetTimeMs = nd != null ? nd.startTime : songPos;
             payload.headAbsoluteOffsetMs = Mathf.Abs((nd != null ? nd.startTime : songPos) - songPos);
             payload.hasHeadTiming = nd != null;
+            JudgeCostProbe.Mark("judge");
             Protection.ResolveHeadJudgment(c, payload, nowSongPos, true, GetNearbyNotes(nowSongPos), goodMs, ApplyJudgmentPayload);
+            JudgeCostProbe.Mark("apply");
             // ── 100ms co-judge check ──────────────────────────────────────────
             if (!TryCoJudge(c, buttonId, songPos)) ConsumeInputForNote(buttonId, curFrame, pressSongPos, inputEventId);
             // ─────────────────────────────────────────────────────────────────
@@ -1269,7 +1280,7 @@ public class JudgmentManager : MonoBehaviour
                 return true;
             }
 
-            if (HoldJudgment.IsHoldLikeNote(c) || c.IsSoft || IsGestureNote(nd)) return false;
+            if (HoldJudgment.IsHoldLikeNote(c) || c.IsSoft || c.IsSlide || c.IsTrill) return false;
 
             bool brushRisk = HasEarlierRivalWithinLock(c, buttonId, songPos);
             float early = nd.startTime - songPos;
@@ -1375,7 +1386,7 @@ public class JudgmentManager : MonoBehaviour
                 // 已經按住的長條頭不會再被判中一次，不是對手。
                 if (activeHoldStates.ContainsKey(other)) continue;
                 NoteData od = other.NoteData;
-                if (od == null || IsGestureNote(od)) continue;
+                if (od == null || other.IsSlide || other.IsTrill) continue;
                 if (od.startTime + InputProtection.LockLaterThanMs >= nd.startTime) continue;
                 if (songPos > od.startTime + goodMs) continue;
                 if (od.startTime - songPos > goodMs + AbsorbWindowMs) continue;
@@ -1678,23 +1689,24 @@ public class JudgmentManager : MonoBehaviour
         private NoteController RegisterGestureInput(int lane, float songPos)
         {
             NoteController matchedTrill = null;
-            foreach (var note in activeNotes)
+            // 只走滑奏／顫音那一份清單。原本這裡掃全部音符，而這個函式是每一下實體
+            // 按鍵都會進來一次 —— 一個和弦就是六次全掃。
+            foreach (var note in activeGestureNotes)
             {
                 if (note == null) continue;
-                // 先看便宜的資料欄位：絕大多數音符不是滑奏或顫音，不必去碰 IsActive。
                 var data = note.NoteData;
-                if (!IsGestureNote(data)) continue;
+                if (data == null) continue;
                 if (!note.IsActive || note.IsJudged || note.IsJudgmentSuppressed) continue;
                 int minLane;
                 int maxLane;
-                if (IsSlideNote(data)) GetSlideContactRange(data, out minLane, out maxLane);
+                if (note.IsSlide) GetSlideContactRange(data, out minLane, out maxLane);
                 else
                 {
                     minLane = Mathf.Min(data.startLane, data.endLane);
                     maxLane = Mathf.Max(data.startLane, data.endLane);
                 }
                 if (lane < minLane || lane > maxLane) continue;
-                float earlyWindow = IsSlideNote(data) ? slideContactGraceMs : goodMs;
+                float earlyWindow = note.IsSlide ? slideContactGraceMs : goodMs;
                 if (songPos < data.startTime - earlyWindow || songPos > data.endTime + slideContactGraceMs) continue;
 
                 var state = GetGestureState(note);
@@ -1893,10 +1905,10 @@ public class JudgmentManager : MonoBehaviour
         private void ProcessGestureNotes(float songPos)
         {
             gestureNotesScratch.Clear();
-            foreach (var note in activeNotes)
+            foreach (var note in activeGestureNotes)
             {
                 if (note == null || !note.IsActive || note.IsJudged || note.IsJudgmentSuppressed) continue;
-                if (IsGestureNote(note.NoteData)) gestureNotesScratch.Add(note);
+                gestureNotesScratch.Add(note);
             }
 
             float trillGapMs = Mathf.Max(50f, trillMaximumInputGapSeconds * 1000f);
@@ -1917,14 +1929,14 @@ public class JudgmentManager : MonoBehaviour
                     state.touched = true;
                     state.lastInputSongPosMs = songPos;
                     state.lastLane = Mathf.RoundToInt((data.startLane + data.endLane) * 0.5f);
-                    if (firstDebugContact && IsTrillNote(data))
+                    if (firstDebugContact && note.IsTrill)
                     {
                         try { note.BeginStreamingJudgment(data.startTime); } catch { }
                     }
                     PulseGestureContact(state, songPos);
                 }
 
-                if (IsSlideNote(data))
+                if (note.IsSlide)
                 {
                     if (songPos >= data.startTime - slideContactGraceMs &&
                         songPos <= data.endTime + slideContactGraceMs &&
@@ -2162,7 +2174,7 @@ public class JudgmentManager : MonoBehaviour
             if (earlierData == null || laterData == null) return false;
             // Slide chains intentionally overlap in both time and lanes. Trill also spans a
             // range for its whole duration. Neither may participate in TAP overlap suppression.
-            if (IsGestureNote(earlierData) || IsGestureNote(laterData)) return false;
+            if (earlier.IsSlide || earlier.IsTrill || later.IsSlide || later.IsTrill) return false;
             if (laterData.startTime <= earlierData.startTime) return false;
             if (!HasLaneRangeOverlap(earlierData, laterData)) return false;
             if (!HasTimeRangeOverlap(earlierData, laterData)) return false;
@@ -2257,7 +2269,7 @@ public class JudgmentManager : MonoBehaviour
                     // Gesture heads were already registered by
                     // RegisterGestureInput. Treating another Trill as a Tap
                     // here would destroy its entire remaining body.
-                    if (IsGestureNote(ond)) continue;
+                    if (other.IsSlide || other.IsTrill) continue;
                     if (Mathf.Abs(ond.startTime - primaryStart) > coJudgeWindowMs) continue;
                     if (!HasLaneRangeOverlap(primaryNd, ond)) continue;
                     // Co-judge: this note shares the input
@@ -2491,13 +2503,29 @@ public class JudgmentManager : MonoBehaviour
                         try
                         {
                             ParticleEffectPlayer.NextSealIsPrecise =
-                                _cachedRecitalMode && !note.IsTrill && !note.IsSlide
+                                PreciseEvaluated(note) && !note.IsTrill && !note.IsSlide
                                 && note.NoteData != null
                                 && DynamicMatches(note.NoteData, buttonId);
+                            // payload 住在上面那個 if 裡，這裡拿不到。beginInfo 是方法層
+                            // 的變數，走 else 那條路時它還是 default —— 而
+                            // default(JudgmentResult) 正好是 Perfect，和自動演奏那個
+                            // 呼叫點給的值一樣，所以這個退路是對的而不只是不會炸。
+                            ParticleEffectPlayer.NextSealTint =
+                                NoteJudgementMeshManager.EnsureCreated()
+                                    .BaseColorFor(forcedResult ?? beginInfo.Result);
+                            // 準時**而且**力度對：第七種封印，自己一套顏色。
+                            ParticleEffectPlayer.NextSealIsFlawless =
+                                ParticleEffectPlayer.NextSealIsPrecise
+                                && (forcedResult ?? beginInfo.Result) == JudgmentResult.Perfect;
                             HitEffectRouter.BeginHold(note, buttonId);
                         }
                         catch { }
-                        finally { ParticleEffectPlayer.NextSealIsPrecise = false; }
+                        finally
+                        {
+                            ParticleEffectPlayer.NextSealIsPrecise = false;
+                            ParticleEffectPlayer.NextSealIsFlawless = false;
+                            ParticleEffectPlayer.NextSealTint = null;
+                        }
                         // KeyHitEffectManager disabled: per-key visual removed (Judge mesh only).
                     }
 
@@ -2534,7 +2562,33 @@ public class JudgmentManager : MonoBehaviour
                 st.pressedLanes.Add(lane);
                 laneToHoldState[lane] = st;
                 try { NoteJudgementMeshManager.EnsureCreated().SetPersistentLit(note, true); } catch { }
-                try { HitEffectRouter.BeginHold(note, lane); } catch { }
+                // **這條路以前什麼旗標都沒設。** BeginHoldTracking 有兩條：handler
+                // 那條會設判定色與力度，這條（真的按鍵進來的那條）沒有 —— 於是
+                // NextSealTint 是 null，封印退回去用「手的顏色」（紅／藍），而且
+                // 永遠不會是精準、更不會是完全完美。長音看不到力度正確的顏色就是
+                // 這個。兩條路要說同一件事。
+                try
+                {
+                    ParticleEffectPlayer.NextSealIsPrecise =
+                        PreciseEvaluated(note) && !note.IsTrill && !note.IsSlide
+                        && note.NoteData != null
+                        && DynamicMatches(note.NoteData, lane);
+                    // 這裡跑在頭被判定之前，拿不到判定結果 —— 和 handler 那條走
+                    // 同一個退路：default(JudgmentResult) 就是 Perfect。
+                    ParticleEffectPlayer.NextSealTint =
+                        NoteJudgementMeshManager.EnsureCreated()
+                            .BaseColorFor(JudgmentResult.Perfect);
+                    ParticleEffectPlayer.NextSealIsFlawless =
+                        ParticleEffectPlayer.NextSealIsPrecise;
+                    HitEffectRouter.BeginHold(note, lane);
+                }
+                catch { }
+                finally
+                {
+                    ParticleEffectPlayer.NextSealIsPrecise = false;
+                    ParticleEffectPlayer.NextSealIsFlawless = false;
+                    ParticleEffectPlayer.NextSealTint = null;
+                }
                 if (_cachedDebugMode) { try { BuildLogger.Log($"[JMgr] BeginHoldTracking(input) state for note={note?.name ?? "<null>"} lane={lane} pressSongPos={songPos} maxExtra={st.maxExtra}"); } catch { } }
                     // KeyHitEffectManager disabled: per-key visual removed (Judge mesh only).
             }
@@ -2549,7 +2603,30 @@ public class JudgmentManager : MonoBehaviour
                 if (!laneToHoldState.TryGetValue(lane, out var st)) return;
                 // For now we don't re-judge the head here — head judgments are routed through Protection and
                 // committed later via ApplyJudgmentPayload. We can trigger local effects and extra per-eighth judgments.
-                try { HitEffectRouter.Play(st.note, lane, JudgmentResult.Perfect); } catch { }
+                // 按著的時候又按一次 —— 還是同一顆音符，所以用同一套顏色。
+                // 不設的話這個爆點會是手的顏色，和它底下那圈封印對不起來。
+                try
+                {
+                    var pressed = st.note;
+                    ParticleEffectPlayer.NextSealIsPrecise =
+                        pressed != null && PreciseEvaluated(pressed)
+                        && !pressed.IsTrill && !pressed.IsSlide
+                        && pressed.NoteData != null
+                        && DynamicMatches(pressed.NoteData, lane);
+                    ParticleEffectPlayer.NextSealTint =
+                        NoteJudgementMeshManager.EnsureCreated()
+                            .BaseColorFor(JudgmentResult.Perfect);
+                    ParticleEffectPlayer.NextSealIsFlawless =
+                        ParticleEffectPlayer.NextSealIsPrecise;
+                    HitEffectRouter.Play(pressed, lane, JudgmentResult.Perfect);
+                }
+                catch { }
+                finally
+                {
+                    ParticleEffectPlayer.NextSealIsPrecise = false;
+                    ParticleEffectPlayer.NextSealIsFlawless = false;
+                    ParticleEffectPlayer.NextSealTint = null;
+                }
                 // extra award now handled by per-frame ProcessHoldExtraAwards
             }
             catch { }
@@ -2687,9 +2764,10 @@ public class JudgmentManager : MonoBehaviour
             catch { }
         }
 
-        private void TryIncrementStats(JudgmentResult res, bool isSustainTick = false)
+        private void TryIncrementStats(JudgmentResult res, bool isSustainTick = false,
+            NoteData note = null)
         {
-            try { StatsManager.Instance?.Increment(res, isSustainTick); } catch { }
+            try { StatsManager.Instance?.Increment(res, isSustainTick, note); } catch { }
             // Mark HUD dirty; actual refresh happens once at end of Update() to avoid
             // N TextMeshPro mesh rebuilds when N notes are judged in the same frame.
             _hudDirty = true;
@@ -2699,25 +2777,16 @@ public class JudgmentManager : MonoBehaviour
         /// Record one judgment whose score share is scaled -- the recital-mode
         /// path, where where the key landed matters as well as when.
         /// </summary>
-        private void TryIncrementStats(JudgmentResult res, bool isSustainTick, decimal itemWeight)
+        private void TryIncrementStats(JudgmentResult res, bool isSustainTick, decimal itemWeight,
+            NoteData note)
         {
-            if (itemWeight == 1m) { TryIncrementStats(res, isSustainTick); return; }
-            try { StatsManager.Instance?.Increment(res, isSustainTick, itemWeight); } catch { }
+            if (itemWeight == 1m) { TryIncrementStats(res, isSustainTick, note); return; }
+            try { StatsManager.Instance?.Increment(res, isSustainTick, itemWeight, note); } catch { }
             // Mark HUD dirty; actual refresh happens once at end of Update() to avoid
             // N TextMeshPro mesh rebuilds when N notes are judged in the same frame.
             _hudDirty = true;
         }
 
-        /// <summary>
-        /// The colour a centre hit's light turns: violet carrying gold.
-        /// </summary>
-        /// <remarks>
-        /// Not plain violet. The rest of this game's light is gold, and a hit
-        /// that swapped to a cold purple would read as a different *kind* of
-        /// event rather than as a better one. Keeping the warmth in it says
-        /// "the same thing, but richer", which is exactly what it is.
-        /// </remarks>
-        private static readonly Color PreciseGlow = new Color(1.06f, 0.72f, 1.24f, 1f);
 
         /// <summary>
         /// 這一顆判定該拿到的配分比例。非演奏會模式永遠是 1。
@@ -2788,9 +2857,48 @@ public class JudgmentManager : MonoBehaviour
             return 1m;
         }
 
+        /// <summary>
+        /// 長押「一直亮著」的那根光柱要不要也帶力度的紫。
+        /// </summary>
+        /// <remarks>
+        /// **這翻掉了一個先前的決定，理由是那個決定的前提變了。** 原本寫著「紫光只屬於
+        /// 落鍵的那一下，持續的接觸光柱回到金色 —— 一路紫下去，紫色就不再是『你剛剛按
+        /// 得很準』，而只是『這是一條長音』」。那是在紫色**整個取代**判定色的時代寫的：
+        /// 當時一條長音會從頭到尾是純紫，判定色完全看不到，所以確實只剩「這是長音」。
+        ///
+        /// 現在紫是疊在判定色上的漸層 —— 柱底仍然是 JUST／GREAT／GOOD 的顏色，紫只在
+        /// 往上淡出的那一截。長音一路亮著的時候，底部那一圈判定色也一路在說話，所以
+        /// 「紫＝長音」的歧義不成立了。
+        ///
+        /// 翻回去只要把這個改成 false：落鍵那一下仍然有紫，持續的柱子回到金色。
+        /// </remarks>
+        private const bool PreciseTintsHoldColumn = true;
+
+        /// <summary>
+        /// 這一顆的強弱該不該被評（＝看得到 PRECISE）。
+        /// </summary>
+        /// <remarks>
+        /// 強弱本來只在演奏會模式評 —— 那是這個功能的家。但**自動演奏按的就是
+        /// 譜面自己的力度**：`AutoJudgeTap` 和 `ApplyJudgmentForHoldStart` 都用
+        /// `PianoKeysound.RecordInput(..., auto: true)` 下鍵，判定端也認得
+        /// `autoPressed` 而跳過玩家手勁的換算。自動演奏是「完美地彈完一次」的
+        /// 樣子，它在強弱這一維本來就是對的，所以不管哪個模式都該看得到那個顏色
+        /// —— 教學示範和選單的自動演奏也才會顯示完整的封印。
+        ///
+        /// **只影響看得到的東西。** 計分與統計（<see cref="RecitalWeight"/>）仍然
+        /// 只在演奏會模式計：自動演奏在那邊本來就不該被當成一次演出。
+        ///
+        /// 代價講清楚：演奏會模式關著的時候，玩家自己彈永遠拿不到 PRECISE，
+        /// 但看自動演奏會看到。要拿掉就把這裡改回 `_cachedRecitalMode`。
+        /// </remarks>
+        private bool PreciseEvaluated(NoteController note)
+        {
+            return _cachedRecitalMode || AutoFor(note);
+        }
+
         private bool IsPrecise(JudgmentPayload payload)
         {
-            if (!_cachedRecitalMode || payload == null) return false;
+            if (payload == null || !PreciseEvaluated(payload.note)) return false;
             // **時間不管。** PRECISE 問的是「力度對不對」，而時間準不準旁邊的
             // JUST / GREAT / GOOD 已經在講了。一個判定名稱只回答一個問題 ——
             // 把兩件事綁在一起的話，玩家看到 PRECISE 少了也不知道該改哪一邊。
@@ -2993,7 +3101,9 @@ public class JudgmentManager : MonoBehaviour
                         EarlyClaimCorrector.RecordJudgment(
                             claimedNd.startLane, claimedNd.endLane,
                             payload.targetTimeMs, payload.inputSongPosMs,
-                            payload.result, RecitalWeight(payload), !payload.isHoldHead,
+                            payload.result,
+                            RecitalWeight(payload) * StatsManager.ScaleFor(claimedNd),
+                            !payload.isHoldHead,
                             payload.note.transform.position);
                     }
                 }
@@ -3784,14 +3894,23 @@ public class JudgmentManager : MonoBehaviour
             return false;
         }
 
-        private void OnJudgmentRevised(int buttonId, UnityEngine.Vector3 notePosition, JudgmentResult res)
+        private void OnJudgmentRevised(int buttonId, UnityEngine.Vector3 notePosition, JudgmentResult res,
+            float signedOffsetMs)
         {
-            ShowJudgementPopups(buttonId, notePosition, res);
+            ShowJudgementPopups(buttonId, notePosition, res, false, signedOffsetMs);
             _hudDirty = true;
         }
 
+        /// <summary>
+        /// <paramref name="signedOffsetMs"/>：正的是晚、負的是早，0 ＝ 不要標。
+        /// </summary>
+        /// <remarks>
+        /// 只有**按下去**的那一刻算早晚。長音的尾巴是放開、節奏加分是系統給的，
+        /// 兩者都傳 0 —— 這和 StatsManager 收集 FAST／SLOW 樣本的規則一致，
+        /// 不然畫面上標了一行字，結算時那一筆卻不在計數裡。
+        /// </remarks>
         private void ShowJudgementPopups(int buttonId, UnityEngine.Vector3 notePosition, JudgmentResult res,
-            bool precise = false)
+            bool precise = false, float signedOffsetMs = 0f)
         {
             try
             {
@@ -3809,7 +3928,8 @@ public class JudgmentManager : MonoBehaviour
             try
             {
                 using (HitchProbe.Measure("judgePopup"))
-                    SimpleJudgePopupManager.Instance?.ShowAtPosition(notePosition, res, precise);
+                    SimpleJudgePopupManager.Instance?.ShowAtPosition(notePosition, res, precise,
+                        signedOffsetMs);
             }
             catch { }
         }
@@ -3823,9 +3943,14 @@ public class JudgmentManager : MonoBehaviour
             try
             {
                 using (HitchProbe.Measure("judgeMesh"))
+                    // **不再拿紫色把判定色換掉。** 舊寫法是
+                    // 舊寫法是把一個紫色當成 overrideColor 傳進去 —— 彈對力度的那一下整個網格變紫，
+                    // 於是 JUST 和 GOOD 只要都彈對力度就長得一模一樣，「打得準不準」
+                    // 被「彈得輕重對不對」蓋掉了。兩件事都要說，所以改成：主色永遠
+                    // 是判定，力度對了則往上漸層成紫。
                     NoteJudgementMeshManager.EnsureCreated().ShowEffect(
                         note, res, persistent, signedTimingOffsetMs, useTimingColor, inputLane,
-                        precise ? PreciseGlow : (Color?)null);
+                        null, precise);
             }
             catch { }
             if (playHitParticles)
@@ -3833,11 +3958,22 @@ public class JudgmentManager : MonoBehaviour
                 try
                 {
                     // 魔法陣的外框跟著判定走：精準的那一下連封印的邊都是紫的。
+                    // 內圈則是判定本身的顏色（JUST 奶油／GREAT 綠／GOOD 藍）。
                     ParticleEffectPlayer.NextSealIsPrecise = precise;
+                    ParticleEffectPlayer.NextSealTint =
+                        NoteJudgementMeshManager.EnsureCreated().BaseColorFor(res);
+                    // 準時**而且**力度對：第七種封印，自己一套顏色。
+                    ParticleEffectPlayer.NextSealIsFlawless =
+                        precise && res == JudgmentResult.Perfect;
                     HitEffectRouter.Play(note, inputLane >= 0 ? inputLane : (note.NoteData?.startLane ?? -1), res);
                 }
                 catch { }
-                finally { ParticleEffectPlayer.NextSealIsPrecise = false; }
+                finally
+                {
+                    ParticleEffectPlayer.NextSealIsPrecise = false;
+                    ParticleEffectPlayer.NextSealIsFlawless = false;
+                    ParticleEffectPlayer.NextSealTint = null;
+                }
             }
         }
 
@@ -3896,7 +4032,7 @@ public class JudgmentManager : MonoBehaviour
             if (payload.result != JudgmentResult.Miss) AbsorbStraysAround(note.NoteData);
             if (!payload.isHoldTail && !payload.isHoldExtra && !payload.isSustainTick)
                 EatenInputProbe.Resolved(note, payload.result == JudgmentResult.Miss);
-            if (_cachedDebugMode) { try { BuildLogger.Log($"[JMgr] ApplyJudgmentPayload note={note.name ?? note.GetInstanceID().ToString()} res={payload.result} head={payload.isHoldHead} tail={payload.isHoldTail} popup={payload.triggerPopup} mesh={payload.triggerMesh} sound={payload.triggerHitSound}"); } catch { } }
+            if (_cachedDebugMode) { try { BuildLogger.Log($"[JMgr] ApplyJudgmentPayload note={note.name ?? note.GetEntityId().ToString()} res={payload.result} head={payload.isHoldHead} tail={payload.isHoldTail} popup={payload.triggerPopup} mesh={payload.triggerMesh} sound={payload.triggerHitSound}"); } catch { } }
 
             INoteHandler handler = null;
             try { handler = GetHandler(note); } catch { handler = null; }
@@ -3910,9 +4046,11 @@ public class JudgmentManager : MonoBehaviour
                     ShowNoteMeshEffect(note, payload.result, false, true, tailTimingOffset, true,
                         payload.buttonId, IsPrecise(payload));
                 bool preciseTail = IsPrecise(payload);
+                // 尾巴不標早晚：那是**放開**的時機，和「按得早或晚」是兩件事，
+                // 同一個字講兩種意思只會讓人照著它調錯方向。
                 if (payload.triggerPopup) { ShowJudgementPopups(payload.buttonId, note.transform.position, payload.result, preciseTail); }
                 TryIncrementStats(payload.result, false,
-                    note.IsStaccato ? RecitalWeight(payload, true) : 1m);
+                    note.IsStaccato ? RecitalWeight(payload, true) : 1m, note.NoteData);
                 RecordTimingOffsetIfNeeded(payload);
                 try { note.OnHoldEnd(payload.result); } catch { }
                 try { handler?.OnFinalizeHold(note, payload.releaseSongPosMs, payload.pressSongPosMs); } catch { }
@@ -3933,14 +4071,13 @@ public class JudgmentManager : MonoBehaviour
                         // First show the timing-position burst, then keep the
                         // Hold contact core anchored on the judgment line.
                         //
-                        // 紫光只屬於**落鍵的那一下**。持續的接觸光柱回到金色：
-                        // 精準講的是手放在哪裡，那是一個瞬間的事實，不是這條
-                        // 長音接下來三秒鐘的狀態 —— 一路紫下去，紫色就不再是
-                        // 「你剛剛按得很準」，而只是「這是一條長音」。
+                        // 兩條都帶力度的紫，見 PreciseTintsHoldColumn —— 紫現在是
+                        // 疊在判定色上的漸層，柱底還是 JUST／GREAT／GOOD 的顏色，
+                        // 所以長音一路亮著也不會把「準」讀成「長」。
                         ShowNoteMeshEffect(note, payload.result, false, true, headTimingOffset, true,
                             payload.buttonId, preciseHead);
                         ShowNoteMeshEffect(note, payload.result, true, false, 0f, false,
-                            payload.buttonId);
+                            payload.buttonId, PreciseTintsHoldColumn && preciseHead);
                     }
                     else
                     {
@@ -3949,8 +4086,9 @@ public class JudgmentManager : MonoBehaviour
                     }
                 }
                 if (payload.triggerHitSound) { try { handler?.PlayHeadSound(note, payload.inputSongPosMs, payload.result); } catch { } }
-                if (payload.triggerPopup) { ShowJudgementPopups(payload.buttonId, note.transform.position, payload.result, preciseHead); }
-                TryIncrementStats(payload.result, false, RecitalWeight(payload, true));
+                if (payload.triggerPopup) { ShowJudgementPopups(payload.buttonId, note.transform.position, payload.result, preciseHead, headTimingOffset); }
+                TryIncrementStats(payload.result, false, RecitalWeight(payload, true),
+                    note.NoteData);
                 RecordTimingOffsetIfNeeded(payload);
                 if (activeHoldStates.TryGetValue(note, out var state))
                 {
@@ -3969,15 +4107,21 @@ public class JudgmentManager : MonoBehaviour
             // Hold extras update score/popups, but the contact core is already
             // continuously lit; do not stack rhythmic brightness pulses over it.
             bool precise = IsPrecise(payload);
+            float timingOffset = payload.inputSongPosMs - payload.targetTimeMs;
             if (payload.triggerMesh && !payload.isHoldExtra)
             {
-                float timingOffset = payload.inputSongPosMs - payload.targetTimeMs;
                 ShowNoteMeshEffect(note, payload.result, false, true, timingOffset, true,
                     payload.buttonId, precise);
             }
             if (payload.triggerHitSound) { try { handler?.PlayHeadSound(note, payload.inputSongPosMs, payload.result); } catch { } }
-            if (payload.triggerPopup) { ShowJudgementPopups(payload.buttonId, note.transform.position, payload.result, precise); }
-            TryIncrementStats(payload.result, payload.isSustainTick, RecitalWeight(payload, true));
+            // 長音的節奏加分和顫音的後續格子不是玩家瞄準的，它們的偏差是合成的 0。
+            if (payload.triggerPopup)
+            {
+                ShowJudgementPopups(payload.buttonId, note.transform.position, payload.result, precise,
+                    payload.isHoldExtra || payload.isSustainTick ? 0f : timingOffset);
+            }
+            TryIncrementStats(payload.result, payload.isSustainTick, RecitalWeight(payload, true),
+                note.NoteData);
             RecordTimingOffsetIfNeeded(payload);
             if (_cachedDebugMode) { try { if (payload.isHoldExtra) { BuildLogger.Log($"[JMgr] ApplyJudgmentPayload: isHoldExtra for note={note?.name ?? "<null>"} res={payload.result} songPos={payload.inputSongPosMs}"); } } catch { } }
             // If this payload is an extra per-hold judgment, do not mark the note as judged/released.
@@ -4066,7 +4210,8 @@ public class JudgmentManager : MonoBehaviour
                 // 和一般音符同一條規則（DynamicMatches）：判不出強弱就放行。以前這裡要求
                 // 「有力度資料」，於是沒量到強弱分界的譜面上，自動演奏的點擊是 PRECISE、
                 // 長條頭卻不是。
-                bool precise = _cachedRecitalMode && head != null && !note.IsTrill && !note.IsSlide;
+                bool precise = PreciseEvaluated(note) && head != null
+                    && !note.IsTrill && !note.IsSlide;
                 // 自動演奏的長條頭不經過 payload，所以也不會經過 RecitalWeight。
                 // 沒有補這一筆的話，自動演奏測出來的統計會少掉所有的長音。
                 if (_cachedRecitalMode && head != null && !note.IsTrill && !note.IsSlide)
@@ -4090,20 +4235,29 @@ public class JudgmentManager : MonoBehaviour
                 }
                 try
                 {
-                    // 先閃一下（精準的話是紫的），再放上一直亮著的金色光柱。
+                    // 先閃一下，再放上一直亮著的光柱。兩條都吃力度的紫。
                     ShowNoteMeshEffect(note, JudgmentResult.Perfect, false, true, 0f, false,
                         centreLane, precise);
                     ShowNoteMeshEffect(note, JudgmentResult.Perfect, true, false, 0f, false,
-                        centreLane);
+                        centreLane, PreciseTintsHoldColumn && precise);
                 }
                 catch { }
                 try
                 {
                     ParticleEffectPlayer.NextSealIsPrecise = precise;
+                    ParticleEffectPlayer.NextSealTint =
+                        NoteJudgementMeshManager.EnsureCreated().BaseColorFor(JudgmentResult.Perfect);
+                    // 這條路的判定固定是 Perfect，所以力度對就是完全完美。
+                    ParticleEffectPlayer.NextSealIsFlawless = precise;
                     HitEffectRouter.BeginHold(note, centreLane >= 0 ? centreLane : (note.NoteData?.startLane ?? -1));
                 }
                 catch { }
-                finally { ParticleEffectPlayer.NextSealIsPrecise = false; }
+                finally
+                {
+                    ParticleEffectPlayer.NextSealIsPrecise = false;
+                    ParticleEffectPlayer.NextSealIsFlawless = false;
+                    ParticleEffectPlayer.NextSealTint = null;
+                }
                 try { SimpleJudgePopupManager.Instance?.ShowAtPosition(note.transform.position,
                     JudgmentResult.Perfect, precise); } catch { }
                 // Also show persistent key-level mesh(s) for the lanes belonging to this note so
@@ -4126,7 +4280,7 @@ public class JudgmentManager : MonoBehaviour
                 try { note.OnHoldStart(JudgmentResult.Perfect); } catch { }
                 Protection.SetProtection(note, GetSongPositionMs() + GetProtectionMs());
                 // stats: count as perfect hit for head
-                try { StatsManager.Instance?.Increment(JudgmentResult.Perfect); } catch { }
+                try { StatsManager.Instance?.Increment(JudgmentResult.Perfect, note.NoteData); } catch { }
                 try { RefreshHudStats(); } catch { }
             }
             catch { }
@@ -4141,7 +4295,7 @@ public class JudgmentManager : MonoBehaviour
                 // record timing offset if available
                 try { StatsManager.Instance?.RecordTimingOffset(accuracyMs, result); } catch { }
                 // increment counts / combo / score
-                try { StatsManager.Instance?.Increment(result); } catch { }
+                try { StatsManager.Instance?.Increment(result, note.NoteData); } catch { }
                 try { RefreshHudStats(); } catch { }
 
                 // play central hit sound for instantaneous judgments (suppress for end/tail judgments if needed)
@@ -4255,18 +4409,20 @@ public class JudgmentManager : MonoBehaviour
             float songPos = GetSongPositionMs();
             UpdateSettingsPreviewCombo(songPos);
             // 暫定判定要在誤觸結算之前：作廢或套用的結果會決定周圍的按鍵被不被吃掉。
-            ProcessProvisionalPresses(songPos);
-            ProcessMelodyChecks(songPos);
+            // 每一段各自量：judgeUpdate 一格花掉 3ms 的時候，光知道總數沒辦法動手。
+            // 探針的成本是每段兩次取時間戳，和這裡任何一段的工作量比都可以忽略。
+            using (HitchProbe.Measure("judProvisional")) ProcessProvisionalPresses(songPos);
+            using (HitchProbe.Measure("judMelody")) ProcessMelodyChecks(songPos);
             FlushPendingStrays();
-            ProcessGestureNotes(songPos);
-            ProcessOverlappedJudgmentSuppressions(songPos);
-            ProcessHeldHoldContacts(songPos);
-            ProcessHoldExtraAwards(songPos);
-            FinalizeExpiredHolds(songPos);
+            using (HitchProbe.Measure("judGesture")) ProcessGestureNotes(songPos);
+            using (HitchProbe.Measure("judOverlap")) ProcessOverlappedJudgmentSuppressions(songPos);
+            using (HitchProbe.Measure("judHoldContact")) ProcessHeldHoldContacts(songPos);
+            using (HitchProbe.Measure("judHoldExtra")) ProcessHoldExtraAwards(songPos);
+            using (HitchProbe.Measure("judExpire")) FinalizeExpiredHolds(songPos);
             // Flush HUD update once per frame (dirty flag set by TryIncrementStats).
-            if (_hudDirty) { _hudDirty = false; RefreshHudStats(); }
+            if (_hudDirty) { _hudDirty = false; using (HitchProbe.Measure("judHud")) RefreshHudStats(); }
             // 版面之後才動，不然這一幀的縮放會被 StyleClassicalHudText 拍回 1。
-            UpdateComboFlourish();
+            using (HitchProbe.Measure("judCombo")) UpdateComboFlourish();
         }
 
         /// <summary>
@@ -4557,7 +4713,7 @@ public class JudgmentManager : MonoBehaviour
                             if (silentFillCount > 0)
                             {
                                 if (!note.IsTutorialDemo)
-                                    try { StatsManager.Instance?.IncrementMany(fillResult, silentFillCount); } catch { }
+                                    try { StatsManager.Instance?.IncrementManyTicks(fillResult, silentFillCount, nd); } catch { }
                                 _hudDirty = true;
                             }
                             // One visible payload is enough; the preceding results were
@@ -4659,7 +4815,7 @@ public class JudgmentManager : MonoBehaviour
                                 if (silentFillCount2 > 0)
                                 {
                                     if (!note.IsTutorialDemo)
-                                        try { StatsManager.Instance?.IncrementMany(fillResult2, silentFillCount2); } catch { }
+                                        try { StatsManager.Instance?.IncrementManyTicks(fillResult2, silentFillCount2, nd); } catch { }
                                     _hudDirty = true;
                                 }
                                 for (int mi2 = 0; mi2 < Mathf.Min(1, missing2); mi2++)
@@ -4722,6 +4878,11 @@ public class JudgmentManager : MonoBehaviour
         {
             if (note == null) return;
             activeNotes.Add(note);
+            // 滑奏／顫音另外記一份：它們佔比極低，而找它們的兩條路一條是
+            // **每一次按鍵**（RegisterGestureInput）、一條是每一格（ProcessGestureNotes）。
+            // 池子裡的音符會換身份，所以兩個方向都要處理。
+            if (note.IsSlide || note.IsTrill) activeGestureNotes.Add(note);
+            else activeGestureNotes.Remove(note);
             try { untrackedHoldLastCheck[note] = float.MinValue; } catch { }
         }
 
@@ -4729,6 +4890,7 @@ public class JudgmentManager : MonoBehaviour
         {
             if (note == null) return;
             activeNotes.Remove(note);
+            activeGestureNotes.Remove(note);
             activeGestureStates.Remove(note);
             // 音符物件會被物件池拿去當下一顆音符用。暫定中的判定若留著，會套到別顆上。
             if (_provisionalPresses.TryGetValue(note, out ProvisionalPress provisional))
@@ -4796,7 +4958,12 @@ public class JudgmentManager : MonoBehaviour
         // Protection & pending handling migrated into JudgmentProtection
 
         // 依歌曲位置取得「時間窗內」的可判定音符，避免頻繁全掃 activeNotes。
-        private System.Collections.Generic.IEnumerable<NoteController> GetNearbyNotes(float songPos)
+        //
+        // 回傳型別是 **List 而不是 IEnumerable**，這一點不能改回去：回傳 IEnumerable
+        // 的話，每一句 foreach 都會把 List 的結構迮d器裝箱成一個物件（一次配置），
+        // 而且裡面每一步 MoveNext/Current 都變成介面呼叫。這張清單一幀被迮d十幾次
+        // （每一下按鍵自己就要五六次），那是按一下就丸下來的垃垃。
+        private System.Collections.Generic.List<NoteController> GetNearbyNotes(float songPos)
         {
             // 若與上次 songPos 差異極小，直接重用 cache。
             //
@@ -4833,7 +5000,7 @@ public class JudgmentManager : MonoBehaviour
                     // Long Hold/Trill bodies remain relevant to head
                     // protection even when their start lies outside the small
                     // Tap lookup window.
-                    bool sustainedOverlap = (HoldJudgment.IsHoldLikeNote(n) || IsGestureNote(nd)) &&
+                    bool sustainedOverlap = (n.IsHoldLike || n.IsSlide || n.IsTrill) &&
                         nd.endTime >= minTime && nd.startTime <= maxTime;
                     if (!sustainedOverlap) continue;
                 }

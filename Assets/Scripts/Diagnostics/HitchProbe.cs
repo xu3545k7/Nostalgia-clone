@@ -40,7 +40,11 @@ public static class HitchProbe
     private const double ReportThresholdMs = 40d;
 
     /// <summary>一格裡最多記幾種區段。超過就丟掉，不要為了診斷去配置記憶體。</summary>
-    private const int MaxStages = 24;
+    /// <remarks>
+    /// 24 太小：標起來的區段已經超過四十種，而超出上限的是**默默被丟掉**的
+    /// —— 被丟掉的那些會轉而計進「沒標起來的 C#」，正好是最容易讓人追錯方向的那一欄。
+    /// </remarks>
+    private const int MaxStages = 96;
 
     private static readonly string[] stageNames = new string[MaxStages];
     private static readonly double[] stageMs = new double[MaxStages];
@@ -242,7 +246,7 @@ public static class HitchProbe
     // 讓格子變慢的東西。
 
     private const double SlowSummarySeconds = 5d;
-    private const int MaxSummaryStages = 40;
+    private const int MaxSummaryStages = 96;
 
     private static readonly string[] summaryNames = new string[MaxSummaryStages];
     private static readonly double[] summarySlowMs = new double[MaxSummaryStages];
@@ -253,6 +257,10 @@ public static class HitchProbe
     private static double summarySlowFrameMs;
     private static double summarySlowCsMs;
     private static double summarySlowStagesMs;
+    // 全部格子的平均，不只慢的那幾格。少了這一對數字就分不出「每一格都貴」跟
+    // 「偶爾有一格爆掉」：前者要削基底成本，後者要找那一下尖峰，修法完全不同。
+    private static double summaryAllFrameMs;
+    private static double summaryAllCsMs;
     private static int summaryGc;
     private static int summarySlowGc;
     private static double summaryStartedAt = -1d;
@@ -286,6 +294,8 @@ public static class HitchProbe
 
         bool slow = frameMs > SlowThresholdMs();
         summaryFrames++;
+        summaryAllFrameMs += frameMs;
+        summaryAllCsMs += prevScriptWallMs;
         if (gcDelta > 0) summaryGc += gcDelta;
         for (int i = 0; i < prevCount; i++)
         {
@@ -309,6 +319,7 @@ public static class HitchProbe
         summaryCount = 0;
         summaryFrames = summarySlowFrames = summaryGc = summarySlowGc = 0;
         summarySlowFrameMs = summarySlowCsMs = summarySlowStagesMs = 0d;
+        summaryAllFrameMs = summaryAllCsMs = 0d;
     }
 
     private static void ReportSlowFrames()
@@ -326,6 +337,15 @@ public static class HitchProbe
                .Append(" unmarkedCs=").Append((cs - stages).ToString("0.0"))
                .Append(" engine=").Append((frame - cs).ToString("0.0"))
                .Append(" gc=").Append(summarySlowGc).Append('/').Append(summaryGc);
+
+        // 全部格子的平均：基底的 C# 成本有多高，以及慢格是不是真的比一般格貴。
+        if (summaryFrames > 0)
+        {
+            builder.Append(" | all avg=")
+                   .Append((summaryAllFrameMs / summaryFrames).ToString("0.0"))
+                   .Append("ms cs=")
+                   .Append((summaryAllCsMs / summaryFrames).ToString("0.0"));
+        }
 
         // 慢幀裡平均最花時間的幾段，旁邊附上全部格子的平均做對照。
         builder.Append(" | slow vs all:");
@@ -378,7 +398,7 @@ public static class HitchProbe
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Install()
     {
-        if (Object.FindFirstObjectByType<Ticker>() != null) return;
+        if (Object.FindAnyObjectByType<Ticker>() != null) return;
         var go = new GameObject("HitchProbe");
         Object.DontDestroyOnLoad(go);
         go.AddComponent<Ticker>();

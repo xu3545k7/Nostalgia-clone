@@ -1,5 +1,6 @@
 ﻿using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Audio;
 
 /// <summary>
 /// Plays the sampled piano as a keysound: one voice per struck note, released by
@@ -104,6 +105,95 @@ public class PianoVoiceManager : MonoBehaviour
     [SerializeField, Range(0.5f, 8f)]
     [Tooltip("How long an undamped top-register string is allowed to ring on its own.")]
     private float undampedRingSeconds = 3f;
+
+    // 制音器之後的殘響
+    // 制音器壓住的是**弦**。已經輻射到琴板、琴箱和房間裡的能量不會跟著停，所以
+    // 真鋼琴的斷奏不是「聲音消失」，是一個短尾巴。
+    //
+    // 取樣本身是乾的（烘的時候 FluidSynth 的殘響單元是關的，見
+    // render_piano_samples.py），所以這裡的兩段式收尾是**弦自己的**尾巴：制音器
+    // 只淡到 ResonanceFloor，剩下的交給第二段放完。
+    //
+    // 房間的尾巴是另一件事，而且**一定要在這個音量包絡的下游**：制音器壓住的是
+    // 弦，房間裡已經散出去的能量不會跟著停。所以它走一條共用的 mixer bus
+    // （PianoRoom，見 EnsureRoomBus），不是烘進取樣裡 —— 烘進去的話放鍵會把
+    // 房間一起切掉，那正是「停得比真琴硬」的那個症狀。
+    //
+    // 多出來的聲部不會排擠正在響的音：EstimateAudibility 把這兩個收尾階段的權重
+    // 壓到 0.25 / 0.05，池滿的時候先被搶走的本來就是這些尾巴。
+    private const float ResonanceFloor = 0.12f;   // 制音器落定後還剩多少（約 -18dB）
+    private const float ResonanceTailMs = 450f;   // 琴板與房間把它放完要多久
+
+    // ── 擺位與房間 ──────────────────────────────────────────────────────────
+    //
+    // **整套取樣是單聲道的**（piano_samples.json 的 channels: 1，1008 個檔）。
+    // 一台所有音都從同一個點發出來的鋼琴，是「聽起來很假」最直接的來源之一 ——
+    // 真琴的低音弦在左、高音弦在右，坐在琴前面聽得很清楚。
+    //
+    // 修法不是重烘成立體聲（那會變成 1.5 GB，而且 FluidSynth 的 pan 對每個鍵都
+    // 一樣，等於只多了一條沒用的聲道）：單聲道取樣在播放時擺位就好，一行、免費、
+    // 而且想調就調。
+    //
+    // 寬度以**玩家坐在琴前**為準：低音在左。最低音到最高音展開 ±PanSpread，
+    // 不用滿格 ±1 —— 滿格會讓最邊緣的音整個跑到一邊的喇叭，那不像鋼琴，像效果器。
+    private const float PanSpread = 0.45f;
+    private const int PanLowPitch = 21;    // A0
+    private const int PanHighPitch = 108;  // C8
+
+    /// <summary>房間那條 bus 的資源名稱（Assets/Resources/PianoRoom.mixer）。</summary>
+    private const string RoomMixerResource = "PianoRoom";
+    /// <summary>bus 上要找的群組名稱。</summary>
+    private const string RoomGroupName = "PianoRoom";
+    /// <summary>混音器裡 expose 出來的那個參數：房間本體的音量（mB）。</summary>
+    private const string RoomWetParameter = "PianoRoomWet";
+    /// <summary>空間感 1.0 時房間多大聲，0 時多小聲（mB，-10000 ＝ 等於關掉）。</summary>
+    private const float RoomWetMaxMb = -700f;
+    private const float RoomWetMinMb = -10000f;
+
+    // ── 弦的共鳴 ────────────────────────────────────────────────────────────
+    //
+    // 踏板踩著的時候所有制音器都抬起來，於是敲一顆音會透過琴板把能量送進**其他
+    // 弦**：和它的泛音對得上的那幾條會自己跟著響。這是「踏板踩下去那一刻整台琴
+    // 亮起來」的來源，也是取樣鋼琴聽起來最像合成器的地方 —— 每一顆音都只是一段
+    // 各自獨立的錄音，彼此之間什麼都沒發生。
+    //
+    // 這裡做的是取樣鋼琴通用的近似：敲下去的時候額外起幾顆**很輕、沒有攻擊感**
+    // 的音在它的泛音上，由踏板一起管。不是物理建模，但它要的那個效果（踏板下
+    // 的「暈」和它放掉時整片一起消失）是對的。
+    private const int ResonanceOctave = 12;
+    private const int ResonanceTwelfth = 19;
+    /// <summary>
+    /// 共鳴 1.0 時，在取樣本身的位準上還要乘多少。
+    /// </summary>
+    /// <remarks>
+    /// **這個數字是量出來的。** 層間的音量差寫在波形裡（見
+    /// <c>piano_samples.json</c> 那一組的量測：k060 的 v0 峰值 −35.9 dBFS、v3
+    /// −18.3、v8 −5.1），所以不能照「相對於敲下那一顆」直接寫比例。
+    ///
+    /// 用 <see cref="ResonanceVelocity"/> 44 挑到的是 v3（−18.3 dBFS），再乘
+    /// velocity_gain[44] 0.84 ＝ −19.8 dBFS。一般力道敲下去那一顆落在 v5–v8，
+    /// 約 −9 dBFS，要讓共鳴低它 24 dB 就得再乘 0.22。
+    ///
+    /// 第一版寫 0.06 是照「低 24 dB」直接算的，結果是 −44 dBFS —— **完全聽不到**，
+    /// 而且症狀會是「這個功能好像沒做」。
+    /// </remarks>
+    private const float ResonanceLevel = 0.22f;
+    /// <summary>用哪一層取樣。低力度那幾層才夠鈍 —— 共鳴沒有琴槌。</summary>
+    private const int ResonanceVelocity = 44;
+    /// <summary>太輕的音帶不動別的弦。</summary>
+    private const int ResonanceMinVelocity = 48;
+    /// <summary>共鳴的音最多同時幾顆。</summary>
+    private const int ResonanceVoiceCap = 16;
+    /// <summary>池子剩不到這麼多空位就不生共鳴 —— 真的在彈的音優先。</summary>
+    private const int ResonanceIdleFloor = 8;
+    /// <summary>慢一點起來，像被帶起來而不是被敲下去。</summary>
+    private const float ResonanceDelaySeconds = 0.012f;
+
+    private AudioMixerGroup roomGroup;
+    private AudioMixer roomMixer;
+    private bool roomChecked;
+    private AudioReverbZone roomZone;
+    private float appliedSpace = -1f;
 
     private PianoSampleManifest manifest;
     private readonly Dictionary<string, AudioClip> clipCache = new Dictionary<string, AudioClip>();
@@ -218,7 +308,9 @@ public class PianoVoiceManager : MonoBehaviour
             {
                 case VoiceStage.Ringing: ringing++; break;
                 case VoiceStage.PedalHeld: pedalHeld++; break;
-                case VoiceStage.Releasing: releasing++; break;
+                // 兩個收尾階段算同一欄：對「有沒有在搶聲部」這個問題它們是同一件事。
+                case VoiceStage.Releasing:
+                case VoiceStage.Resonating: releasing++; break;
             }
             if (voice.Stage != VoiceStage.Idle && voice.Source != null && voice.Source.isPlaying) audible++;
         }
@@ -284,7 +376,8 @@ public class PianoVoiceManager : MonoBehaviour
         Idle,
         Ringing,      // key still down
         PedalHeld,    // key lifted, pedal keeping it alive
-        Releasing,
+        Releasing,    // 制音器正在落下
+        Resonating,   // 弦已經壓住了，還在響的是琴板和房間
     }
 
     private sealed class Voice
@@ -311,6 +404,16 @@ public class PianoVoiceManager : MonoBehaviour
         /// 變成好幾秒的持續錯音。那不只是難聽，它會蓋掉玩家正在跟的旋律。
         /// </remarks>
         public bool IgnoresPedal;
+        /// <summary>這一次收尾要不要留殘響的尾巴（重擊阻尼不留，新音會蓋過去）。</summary>
+        public bool Resonates;
+        /// <summary>
+        /// 這顆不是彈出來的，是被別的弦帶起來的（見 <see cref="ExciteSympathetic"/>）。
+        /// </summary>
+        /// <remarks>
+        /// 兩個後果：搶聲部的時候它最先被犧牲（它本來就在 -24dB 以下），而且沒有人
+        /// 會對它呼叫 NoteOff —— 它從頭到尾由踏板負責，踏板放掉就跟著落下。
+        /// </remarks>
+        public bool IsResonance;
     }
 
     public bool IsReady => manifest != null && voices != null;
@@ -395,7 +498,7 @@ public class PianoVoiceManager : MonoBehaviour
     public static PianoVoiceManager EnsureCreated()
     {
         if (Instance != null) return Instance;
-        var existing = FindFirstObjectByType<PianoVoiceManager>();
+        var existing = FindAnyObjectByType<PianoVoiceManager>();
         if (existing != null)
         {
             Instance = existing;
@@ -424,6 +527,7 @@ public class PianoVoiceManager : MonoBehaviour
             return;
         }
 
+        EnsureRoomBus();
         voices = new Voice[ResolveVoiceCount()];
         for (int i = 0; i < voices.Length; i++)
         {
@@ -433,11 +537,15 @@ public class PianoVoiceManager : MonoBehaviour
             source.playOnAwake = false;
             source.loop = false;
             source.spatialBlend = 0f;
-            // Nothing on this bus wants effects, and skipping them saves a pass
-            // per voice — worth having when dozens sound at once.
+            // bypassEffects / bypassListenerEffects 指的是**這個 source 自己掛的
+            // filter 元件**和 listener 上的全域 filter，和 mixer 群組上的效果無關
+            // —— 所以房間那條 bus 不受這兩個旗標影響，而省下的那一道還是省下來了。
             source.bypassEffects = true;
             source.bypassListenerEffects = true;
-            source.bypassReverbZones = true;
+            // 反射區只有在混音器那條路走不通時才當後備（見 EnsureRoomBus）。
+            source.bypassReverbZones = roomZone == null;
+            source.reverbZoneMix = 0f;
+            if (roomGroup != null) source.outputAudioMixerGroup = roomGroup;
             // Unity only renders m_RealVoiceCount sources at once and virtualises
             // the rest by priority. A dense chord lights up dozens of these, so
             // they must rank below the music — otherwise the song itself is what
@@ -450,6 +558,137 @@ public class PianoVoiceManager : MonoBehaviour
     private void OnDestroy()
     {
         if (Instance == this) Instance = null;
+    }
+
+    /// <summary>這個音高在喇叭之間的位置。低音在左，照玩家坐著的方向。</summary>
+    /// <remarks>
+    /// 線性映射就夠了：鋼琴的弦本來就是沿著一條直線排的，而這條線在耳朵裡的張角
+    /// 幾乎是等分的。中央 C 附近會落在略偏左的位置（60 在 21–108 之間偏低），
+    /// 這和實際坐在琴前的感受一致。
+    /// </remarks>
+    private float PanFor(int pitch) => PanCurve(pitch, PanSpread * SpaceAmount());
+
+    /// <summary>擺位本身的算式。公開是為了能單獨驗（PianoSpaceTests）。</summary>
+    /// <remarks>
+    /// 弄錯正負號的後果是整台琴左右相反，而那是一個**聽得出來怪、但很難說出哪裡
+    /// 怪**的狀態：低音在右邊的鋼琴不存在，可是沒有參照物的時候不會立刻想到是鏡像。
+    /// </remarks>
+    public static float PanCurve(int pitch, float spread)
+    {
+        float span = PanHighPitch - PanLowPitch;
+        float position = Mathf.Clamp01((pitch - PanLowPitch) / span);
+        return (position * 2f - 1f) * spread;
+    }
+
+    /// <summary>玩家設的「空間感」。讀不到設定就用一個保守的預設。</summary>
+    private float SpaceAmount()
+    {
+        var settings = SettingsManager.Instance;
+        return settings != null ? settings.PianoSpace : 0.6f;
+    }
+
+    /// <summary>
+    /// 把整台琴接到一條共用的房間 bus 上。
+    /// </summary>
+    /// <remarks>
+    /// **為什麼是共用的一條，不是每個 voice 一份。** 一份 AudioReverbFilter 就是
+    /// 一顆 DSP，而這裡有上百個 voice。真房間也只有一個：所有的弦都在同一個空間裡
+    /// 激發同一片殘響場。
+    ///
+    /// **為什麼不是烘進取樣。** 房間必須在音量包絡的下游。烘進取樣的話，制音器
+    /// 把音量拉下來時會連房間一起拉下來 —— 放鍵的瞬間整個房間也消失，那比完全
+    /// 沒有殘響更不像真的。
+    ///
+    /// 混音器資產讀不到的時候退到 <see cref="AudioReverbZone"/>：那是內建元件、
+    /// 不需要資產，用的是全域那一顆殘響 DSP。兩條都不成立就維持原本的乾聲，
+    /// 不會壞掉，只是沒有房間。
+    /// </remarks>
+    private void EnsureRoomBus()
+    {
+        if (roomChecked) return;
+        roomChecked = true;
+
+        roomMixer = Resources.Load<AudioMixer>(RoomMixerResource);
+        if (roomMixer != null)
+        {
+            AudioMixerGroup[] groups = roomMixer.FindMatchingGroups(RoomGroupName);
+            for (int i = 0; i < (groups != null ? groups.Length : 0); i++)
+            {
+                if (groups[i] != null && groups[i].name == RoomGroupName)
+                {
+                    roomGroup = groups[i];
+                    break;
+                }
+            }
+        }
+
+        if (roomGroup != null)
+        {
+            Debug.Log("[PianoVoiceManager] Piano room bus ready: " + RoomMixerResource +
+                      "/" + RoomGroupName + ".");
+            return;
+        }
+
+        // 後備：一個很大的反射區蓋住聽者。半徑要大到玩家怎麼動都在裡面 ——
+        // 這不是一個「空間」，它代表的是「整個場景就在這間房裡」。
+        var zoneObject = new GameObject("PianoRoomZone");
+        zoneObject.transform.SetParent(transform, false);
+        roomZone = zoneObject.AddComponent<AudioReverbZone>();
+        roomZone.minDistance = 1f;
+        roomZone.maxDistance = 10000f;
+        roomZone.reverbPreset = AudioReverbPreset.User;
+        // 反射區是一條 send，所以沒有 dryLevel（乾訊號不經過它）；
+        // 另外兩個欄位在這個元件上叫 reflections / reverb，不是 ...Level。
+        roomZone.room = -1100;
+        roomZone.roomHF = -600;
+        roomZone.decayTime = 1.55f;
+        roomZone.decayHFRatio = 0.62f;
+        roomZone.reflections = -1800;
+        roomZone.reflectionsDelay = 0.011f;
+        roomZone.reverb = -500;
+        roomZone.reverbDelay = 0.022f;
+        roomZone.diffusion = 100f;
+        roomZone.density = 100f;
+        roomZone.HFReference = 5000f;
+        roomZone.LFReference = 250f;
+        Debug.LogWarning("[PianoVoiceManager] " + RoomMixerResource +
+                         " mixer not available; falling back to a reverb zone.");
+    }
+
+    /// <summary>
+    /// 把「空間感」送進房間。設定一改就生效，不必重開。
+    /// </summary>
+    /// <remarks>
+    /// 0 就是完全乾聲，而且**擺位也收回中央** —— 那一格的意思是「回到原本那個
+    /// 聲音」，只關掉其中一半會讓人以為設定沒生效。
+    /// </remarks>
+    private void ApplyRoomAmount()
+    {
+        float space = Mathf.Clamp01(SpaceAmount());
+        if (Mathf.Approximately(space, appliedSpace)) return;
+        appliedSpace = space;
+
+        if (roomMixer != null)
+        {
+            // mB 是對數刻度，所以滑桿要走在它上面，不是走在線性音量上。
+            float wet = space <= 0.0001f
+                ? RoomWetMinMb
+                : Mathf.Lerp(RoomWetMinMb, RoomWetMaxMb, Mathf.Pow(space, 0.35f));
+            roomMixer.SetFloat(RoomWetParameter, wet);
+        }
+
+        if (roomZone != null) roomZone.enabled = space > 0.0001f;
+        if (voices == null) return;
+        for (int i = 0; i < voices.Length; i++)
+        {
+            AudioSource source = voices[i] != null ? voices[i].Source : null;
+            if (source == null) continue;
+            if (roomZone != null)
+            {
+                source.bypassReverbZones = space <= 0.0001f;
+                source.reverbZoneMix = space;
+            }
+        }
     }
 
     /// <summary>Points the pedal envelope at the chart being played.</summary>
@@ -513,7 +752,32 @@ public class PianoVoiceManager : MonoBehaviour
     public long NoteOn(int pitch, int velocity, double gateOffMs = -1d, float volumeScale = 1f,
         float delaySeconds = 0f, bool ignorePedal = false)
     {
+        // 琴槌回到弦上，那條弦就停了 —— 包含它之前是被別的音帶起來的那一條。
+        // 不然同一個音高會同時有「真的那一顆」和「被帶起來的那一條」。
+        DampResonanceAt(pitch);
+        long handle = StartVoice(pitch, velocity, gateOffMs, volumeScale, delaySeconds,
+            ignorePedal, resonance: false);
+        // 誤觸音不帶共鳴。被帶起來的弦是踏板撐著的，所以那會變成「按錯的那一下
+        // 在踏板段落裡留下一片持續的錯誤和聲」—— 正是 IgnoresPedal 要擋的東西。
+        if (handle != 0 && !ignorePedal) ExciteSympathetic(pitch, velocity);
+        return handle;
+    }
+
+    /// <param name="resonance">
+    /// 這顆是被別的弦帶起來的，不是彈出來的（<see cref="Voice.IsResonance"/>）。
+    /// </param>
+    /// <remarks>
+    /// 公開的 <see cref="NoteOn"/> 和共鳴共用這一條，不是各寫一份：取樣層的選擇、
+    /// 不卡住的替補、預熱比對全都在這裡面，複製一份遲早會有一邊長歪。
+    /// </remarks>
+    private long StartVoice(int pitch, int velocity, double gateOffMs, float volumeScale,
+        float delaySeconds, bool ignorePedal, bool resonance)
+    {
         if (!IsReady) return 0;
+        // 力度抬到聽得見的範圍。之後的每一步（取樣層、增益、替補、預熱比對）
+        // 都用抬過的值，不然輕音會用沒預熱過的取樣播。
+        // 共鳴那條路自己挑好了層，再抬一次會把它抬成一顆真的音。
+        if (!resonance) velocity = PianoDynamics.Lift(velocity);
         if (!manifest.TryResolve(pitch, velocity, out PianoSampleZone zone,
                 out float pitchRatio, out float gain))
         {
@@ -528,17 +792,21 @@ public class PianoVoiceManager : MonoBehaviour
         voice.Token++;
         voice.Pitch = pitch;
         voice.Gain = Mathf.Clamp(gain * volumeScale * masterVolume, 0f, 2f);
-        voice.Stage = VoiceStage.Ringing;
+        // 共鳴的弦沒有人按著它的鍵，所以它一出生就是「踏板撐著」那一階：
+        // 踏板放掉時走的是和其他音同一條落下路徑。
+        voice.Stage = resonance ? VoiceStage.PedalHeld : VoiceStage.Ringing;
         voice.ReleaseElapsed = 0f;
         voice.ReleaseSeconds = 0f;
         voice.GateOffMs = gateOffMs;
         voice.ReleasedByKey = false;
         voice.IgnoresPedal = ignorePedal;
+        voice.IsResonance = resonance;
 
         AudioSource source = voice.Source;
         source.clip = clip;
         source.pitch = pitchRatio;
         source.volume = voice.Gain;
+        source.panStereo = PanFor(pitch);
         source.time = 0f;
         if (delaySeconds > 0f)
         {
@@ -552,6 +820,102 @@ public class PianoVoiceManager : MonoBehaviour
         }
         noteOnsSinceLastReport++;
         return Handle(voice);
+    }
+
+    /// <summary>
+    /// 敲下一顆音的時候，把踏板下那些對得上泛音的弦也帶起來。
+    /// </summary>
+    /// <remarks>
+    /// **只有踏板踩著才有。** 制音器壓在弦上的時候那條弦不會響，而踏板下與踏板上
+    /// 的這個差別正是要做出來的東西 —— 兩種狀態聽起來一樣的話，這個功能等於沒做。
+    ///
+    /// **只往上，不往下。** 能量走的是泛音：敲 C3 會帶起 C4（八度）和 G4（十二度），
+    /// 因為那兩條弦的基音就落在 C3 的泛音上。反過來敲 C4 不會讓 C3 的基音響起來
+    /// （只會激發它的泛音，而那用取樣做不出來，硬做會變成一顆低八度的鬼音）。
+    ///
+    /// **高音只帶一顆。** 高音弦的夥伴少，而且八度以上很快就出了琴的範圍；帶兩顆
+    /// 只會讓高音區變尖。
+    ///
+    /// **同一條弦不重複帶。** 已經在響的弦不會因為再被激發一次而重新起音 ——
+    /// 物理上是這樣，實作上這也是密集樂段不會把聲部池吃光的原因。
+    /// </remarks>
+    private void ExciteSympathetic(int pitch, int velocity)
+    {
+        float amount = ResonanceAmount();
+        if (amount <= 0.0001f) return;
+        // 用上一格算好的踏板狀態：Update 每格都會更新它，而差一格在這裡聽不出來，
+        // 卻省掉每顆音都去查一次踏板曲線。
+        if (!pedalWasDown) return;
+        if (velocity < ResonanceMinVelocity) return;
+
+        if (!CountResonanceRoom(out int idle, out int resonanceVoices)) return;
+        if (idle < ResonanceIdleFloor || resonanceVoices >= ResonanceVoiceCap) return;
+
+        // 敲得重，帶起來的也多。用的是**玩家手上那個力度**（還沒經過 Lift）：
+        // Lift 會把所有輕音抬到 37 以上，抬過之後就分不出他到底彈多輕了。
+        float strength = Mathf.Lerp(0.5f, 1.25f,
+            Mathf.Clamp01((velocity - ResonanceMinVelocity) / (127f - ResonanceMinVelocity)));
+        float level = ResonanceLevel * amount * strength;
+        ExciteOne(pitch + ResonanceOctave, level);
+        // 低音弦帶得動的夥伴多得多，而且那正是踏板下低音「暈開」的來源。
+        if (pitch <= 60) ExciteOne(pitch + ResonanceTwelfth, level * 0.7f);
+    }
+
+    private void ExciteOne(int pitch, float level)
+    {
+        if (pitch < manifest.lowest_pitch || pitch > manifest.highest_pitch) return;
+        if (IsPitchSounding(pitch)) return;
+        StartVoice(pitch, ResonanceVelocity, gateOffMs: -1d, volumeScale: level,
+            delaySeconds: ResonanceDelaySeconds, ignorePedal: false, resonance: true);
+    }
+
+    /// <summary>這個音高上被帶起來的那條弦停掉。真的要彈它了。</summary>
+    private void DampResonanceAt(int pitch)
+    {
+        if (voices == null) return;
+        for (int i = 0; i < voices.Length; i++)
+        {
+            Voice voice = voices[i];
+            if (!voice.IsResonance) continue;
+            if (voice.Pitch != pitch) continue;
+            if (voice.Stage != VoiceStage.Ringing && voice.Stage != VoiceStage.PedalHeld) continue;
+            BeginRelease(voice, RetriggerDampMs, resonates: false);
+        }
+    }
+
+    /// <summary>這個音高現在有沒有在響（真的音或已經被帶起來的弦都算）。</summary>
+    private bool IsPitchSounding(int pitch)
+    {
+        for (int i = 0; i < voices.Length; i++)
+        {
+            Voice voice = voices[i];
+            if (voice.Stage == VoiceStage.Idle || voice.Stage == VoiceStage.Resonating) continue;
+            if (voice.Pitch == pitch) return true;
+        }
+        return false;
+    }
+
+    /// <summary>池子還有多少空位、已經有幾顆共鳴。一趟掃完，不要為兩個數字掃兩次。</summary>
+    private bool CountResonanceRoom(out int idle, out int resonanceVoices)
+    {
+        idle = 0;
+        resonanceVoices = 0;
+        if (voices == null) return false;
+        int usable = VoiceLimit > 0 ? Mathf.Min(VoiceLimit, voices.Length) : voices.Length;
+        for (int i = 0; i < usable; i++)
+        {
+            Voice voice = voices[i];
+            if (voice.Stage == VoiceStage.Idle) idle++;
+            else if (voice.IsResonance) resonanceVoices++;
+        }
+        return true;
+    }
+
+    /// <summary>玩家設的「琴弦共鳴」。</summary>
+    private float ResonanceAmount()
+    {
+        var settings = SettingsManager.Instance;
+        return settings != null ? settings.PianoResonance : 0.5f;
     }
 
     /// <summary>
@@ -784,11 +1148,14 @@ public class PianoVoiceManager : MonoBehaviour
     {
         Voice voice = Resolve(handle);
         if (voice == null || voice.Stage == VoiceStage.Idle ||
-            voice.Stage == VoiceStage.Releasing)
+            voice.Stage == VoiceStage.Releasing ||
+            voice.Stage == VoiceStage.Resonating)
         {
             return;
         }
-        BeginRelease(voice, RetriggerDampMs);
+        // 不留殘響尾巴：這一刻同一個音高的新音正要響，尾巴只會被它蓋掉，
+        // 而顫音這種連續重擊會讓那些尾巴一層層疊起來。
+        BeginRelease(voice, RetriggerDampMs, resonates: false);
     }
 
     /// <summary>Sub-notes carry the MIDI pitch directly, or the 1..88 index.</summary>
@@ -818,7 +1185,11 @@ public class PianoVoiceManager : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("pianoVoices");
         if (!IsReady) return;
+
+        // 設定改了就跟著改，不必重開一首。值沒變的時候這一行幾乎沒有成本。
+        ApplyRoomAmount();
 
         double songMs = CurrentSongMs();
         bool pedalDown = ResolvePedalDown(songMs);
@@ -857,6 +1228,7 @@ public class PianoVoiceManager : MonoBehaviour
             // pedal that never reads as lifted — voices cannot pile up and
             // starve the pool. By this point a piano string is inaudible anyway.
             if (voice.Stage != VoiceStage.Idle && voice.Stage != VoiceStage.Releasing &&
+                voice.Stage != VoiceStage.Resonating &&
                 Time.unscaledTime - voice.StartedRealtime > maxVoiceSeconds)
             {
                 BeginRelease(voice, DamperMsFor(voice.Pitch, pedalReleaseMs));
@@ -899,8 +1271,27 @@ public class PianoVoiceManager : MonoBehaviour
                         : 1f;
                     // Damper fall is closer to exponential than linear; squaring
                     // keeps the tail from ending in an audible step.
-                    voice.Source.volume = voice.Gain * (1f - t) * (1f - t);
-                    if (t >= 1f) Recycle(voice);
+                    float fall = (1f - t) * (1f - t);
+                    // 留尾巴的話這一段淡到 ResonanceFloor 就交棒，不是淡到 0。
+                    voice.Source.volume = voice.Gain *
+                        (voice.Resonates ? Mathf.Lerp(ResonanceFloor, 1f, fall) : fall);
+                    if (t >= 1f)
+                    {
+                        if (voice.Resonates) BeginResonance(voice);
+                        else Recycle(voice);
+                    }
+                    continue;
+
+                case VoiceStage.Resonating:
+                    // 弦已經被壓住了，踏板**救不回來**（所以這裡沒有 recapture 分支：
+                    // 把它接回去等於讓一個死掉的音重新延續）。
+                    voice.ReleaseElapsed += deltaTime;
+                    float ring = voice.ReleaseSeconds > 0f
+                        ? Mathf.Clamp01(voice.ReleaseElapsed / voice.ReleaseSeconds)
+                        : 1f;
+                    voice.Source.volume = voice.Gain * ResonanceFloor * (1f - ring) * (1f - ring);
+                    // 取樣自己先放完的話就直接還聲部，不用把尾巴空跑完。
+                    if (ring >= 1f || !voice.Source.isPlaying) Recycle(voice);
                     continue;
             }
 
@@ -1002,13 +1393,32 @@ public class PianoVoiceManager : MonoBehaviour
         return ms;
     }
 
-    private void BeginRelease(Voice voice, float milliseconds, bool byKey = false)
+    private void BeginRelease(Voice voice, float milliseconds, bool byKey = false,
+                              bool resonates = true)
     {
         voice.Stage = VoiceStage.Releasing;
         voice.ReleaseSeconds = Mathf.Max(0.001f, milliseconds / 1000f);
         voice.ReleaseElapsed = 0f;
         voice.Gain = voice.Source.volume;
         voice.ReleasedByKey = byKey;
+        voice.Resonates = resonates;
+    }
+
+    /// <summary>
+    /// 制音器已經落定，接著放的是琴板與房間裡剩下的能量。
+    /// </summary>
+    /// <remarks>
+    /// 第一段收在 <see cref="ResonanceFloor"/>，所以這裡把 <c>Gain</c> 還原回
+    /// 「沒有衰減時的滿格」，第二段再乘回同一個係數才接得平順——第一段有可能被
+    /// 踏板中途接走又放回來，直接沿用舊的 Gain 會跳一階。
+    /// </remarks>
+    private static void BeginResonance(Voice voice)
+    {
+        voice.Stage = VoiceStage.Resonating;
+        voice.ReleaseSeconds = Mathf.Max(0.001f, ResonanceTailMs / 1000f);
+        voice.ReleaseElapsed = 0f;
+        voice.Gain = voice.Source.volume / Mathf.Max(0.0001f, ResonanceFloor);
+        voice.ReleasedByKey = false;
     }
 
     /// <summary>
@@ -1060,6 +1470,11 @@ public class PianoVoiceManager : MonoBehaviour
         float level = voice.Gain * Mathf.Pow(0.5f, elapsed / Mathf.Max(0.1f, decayHalfLifeSeconds));
         // A voice already damping is leaving regardless, so it is the better victim.
         if (voice.Stage == VoiceStage.Releasing) level *= 0.25f;
+        // 殘響的尾巴比正在落下的制音器更該讓位：它已經在 -18dB 以下了。
+        else if (voice.Stage == VoiceStage.Resonating) level *= 0.05f;
+        // 被帶起來的弦永遠排在最後面：它存在的意義是讓別的音好聽，自己被搶掉
+        // 比真的在彈的音被搶掉便宜得多。
+        if (voice.IsResonance) level *= 0.03f;
         return level;
     }
 
@@ -1072,12 +1487,23 @@ public class PianoVoiceManager : MonoBehaviour
     /// quietest voice instead means the note that disappears is the one closest
     /// to inaudible already, so a stolen voice is not heard as a dropout.
     /// </remarks>
+    /// <summary>
+    /// 只動用聲部池的前幾個（0 ＝ 全部）。效能設定用的：每個聲部都是一個要即時
+    /// 變調混音的 AudioSource，平板的 CPU 撐不住整池同時響。
+    /// </summary>
+    /// <remarks>
+    /// 只限制「新的一顆音去哪裡找聲部」，不重建池：調低時，超出範圍、還在響的
+    /// 聲部讓它自然結束，不會在演奏中途被一刀切掉。
+    /// </remarks>
+    public static int VoiceLimit;
+
     private Voice TakeVoice()
     {
         Voice quietest = null;
         float quietestLevel = float.MaxValue;
 
-        for (int i = 0; i < voices.Length; i++)
+        int usable = VoiceLimit > 0 ? Mathf.Min(VoiceLimit, voices.Length) : voices.Length;
+        for (int i = 0; i < usable; i++)
         {
             Voice voice = voices[i];
             if (voice.Stage == VoiceStage.Idle) return voice;
@@ -1096,7 +1522,7 @@ public class PianoVoiceManager : MonoBehaviour
         if (!warnedPoolExhausted)
         {
             warnedPoolExhausted = true;
-            Debug.LogWarning($"PianoVoiceManager: all {voices.Length} voices busy; " +
+            Debug.LogWarning($"PianoVoiceManager: all {usable} voices busy; " +
                              "stealing the quietest. Constant stealing means voices are leaking.");
         }
 
@@ -1306,17 +1732,17 @@ public class PianoVoiceManager : MonoBehaviour
         prewarmRoutine = StartCoroutine(PrewarmClips(wanted));
     }
 
+    /// <summary>The velocity this note will be played at, so prewarm loads that sample.</summary>
+    /// <remarks>
+    /// Asks the hit site rather than repeating its rules. The copy that used to
+    /// live here never looked at <c>data.velocity</c> at all and skipped the
+    /// dynamic expansion, so every note whose velocity had been restored — most
+    /// of the library — was warmed one or more bands away from the clip that
+    /// actually sounds, and paid for it with a cold load on the first hit.
+    /// </remarks>
     private static int ChartVelocityOf(NoteData data)
     {
-        if (data.subNotes != null)
-        {
-            for (int i = 0; i < data.subNotes.Count; i++)
-            {
-                SubNoteData sub = data.subNotes[i];
-                if (sub != null && sub.velocity > 0) return Mathf.Clamp(sub.velocity, 1, 127);
-            }
-        }
-        return 80;
+        return PianoKeysound.ChartVelocity(data);
     }
 
     /// <summary>Adds the sample this note resolves to, and its velocity neighbours.</summary>
@@ -1324,6 +1750,8 @@ public class PianoVoiceManager : MonoBehaviour
         HashSet<string> seen, System.Collections.Generic.List<string> wanted)
     {
         if (pitch < 0) return;
+        // 和 NoteOn 用同一個抬升，鄰居也在抬過的域裡算——要預熱的是實際會播的那一層。
+        velocity = PianoDynamics.Lift(velocity);
         AddSample(pitch, velocity, seen, wanted);
         if (!playerTouch) return;
         // The bands are 8-15 wide, so ±16 reaches the neighbour on either side

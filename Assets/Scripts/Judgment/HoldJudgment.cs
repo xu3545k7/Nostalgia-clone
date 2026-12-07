@@ -11,20 +11,32 @@ namespace Judgment
         private static float cachedDensityIntervalMs;
 
         // Determine whether a note should be treated as a hold-like note
+        /// <summary>
+        /// 這顆音符要不要走長條那一套。
+        /// </summary>
+        /// <remarks>
+        /// 答案在音符出生的時候就算好了（<see cref="NoteController.IsHoldLike"/>）。
+        /// 原本每次呼叫都要做三次 <c>OrdinalIgnoreCase</c> 字串比較加一次
+        /// <c>int.TryParse</c>，而這個函式在判定裡是 **O(視窗內音符數)**：
+        /// GetNearbyNotes 重建、ProcessHeldHoldContacts、每一次按鍵的保護計算各掃一遍。
+        /// 一格下來幾百次，全部都在問同一顆音符同一個不會變的問題。
+        /// </remarks>
         public static bool IsHoldLikeNote(NoteController note)
         {
-            if (note == null) return false;
+            return note != null && note.IsHoldLike;
+        }
 
-            if (note.IsStaccato)
-            {
-                return true;
-            }
+        /// <summary>
+        /// 上面那個判斷本體，給 <see cref="NoteController"/> 在 Initialize 時算一次。
+        /// </summary>
+        /// <param name="staccato">呼叫端已經算好的斷奏旗標（它自己有一套規則）。</param>
+        public static bool IsHoldLikeData(NoteData nd, bool staccato)
+        {
+            if (staccato) return true;
+            if (nd == null) return false;
 
             try
             {
-                var nd = note.NoteData;
-                if (nd == null) return false;
-
                 if (!string.IsNullOrEmpty(nd.type))
                 {
                     if (string.Equals(nd.type, "hold", StringComparison.OrdinalIgnoreCase))
@@ -35,7 +47,8 @@ namespace Judgment
                     {
                         return true;
                     }
-                    if (int.TryParse(nd.type, out int parsedType) && (parsedType == 2 || parsedType == 3))
+                    if (LooksNumeric(nd.type) &&
+                        int.TryParse(nd.type, out int parsedType) && (parsedType == 2 || parsedType == 3))
                     {
                         return true;
                     }
@@ -48,6 +61,25 @@ namespace Judgment
             }
             catch { }
 
+            return false;
+        }
+
+        /// <summary>
+        /// 這個字串有沒有可能被 <c>int.TryParse</c> 接受。
+        /// </summary>
+        /// <remarks>
+        /// TryParse 失敗也要走一遍 NumberFormatInfo 和整個字元掃描，是這裡最貴的一步，
+        /// 而譜面的 type 幾乎都是 "tap"／"hold" 這種字。第一個字元不可能開頭一個數字
+        /// 就直接跳過 —— 判斷條件和 TryParse 接受的開頭完全一致，所以結果不變。
+        /// </remarks>
+        internal static bool LooksNumeric(string text)
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (char.IsWhiteSpace(c)) continue;
+                return (c >= '0' && c <= '9') || c == '+' || c == '-';
+            }
             return false;
         }
 

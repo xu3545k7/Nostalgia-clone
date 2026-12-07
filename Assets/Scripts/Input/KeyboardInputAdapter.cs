@@ -21,6 +21,14 @@ public class KeyboardInputAdapter : MonoBehaviour
     public bool debug = false;
 
     private bool[] pressedState = new bool[LaneCount];
+
+    /// <summary>沒有對照表時的預設：a..z 再接 9、0（和 botton_setting.json 同一個順序）。</summary>
+    private static readonly Key[] DefaultLaneKeys =
+    {
+        Key.A, Key.B, Key.C, Key.D, Key.E, Key.F, Key.G, Key.H, Key.I, Key.J,
+        Key.K, Key.L, Key.M, Key.N, Key.O, Key.P, Key.Q, Key.R, Key.S, Key.T,
+        Key.U, Key.V, Key.W, Key.X, Key.Y, Key.Z, Key.Digit9, Key.Digit0
+    };
     private static long inputEventSequence;
 
     void OnValidate()
@@ -49,13 +57,8 @@ public class KeyboardInputAdapter : MonoBehaviour
         for (int i = 0; i < laneKeys.Length; i++) if (laneKeys[i] != Key.None) { anyAssigned = true; break; }
         if (!loadedFromResources && !anyAssigned)
         {
-            // default: map a..z, then 9, 0 (matches botton_setting.json ordering)
-            Key[] defaults = new Key[] {
-                Key.A, Key.B, Key.C, Key.D, Key.E, Key.F, Key.G, Key.H, Key.I, Key.J,
-                Key.K, Key.L, Key.M, Key.N, Key.O, Key.P, Key.Q, Key.R, Key.S, Key.T,
-                Key.U, Key.V, Key.W, Key.X, Key.Y, Key.Z, Key.Digit9, Key.Digit0
-            };
-            for (int i = 0; i < LaneCount && i < defaults.Length; i++) laneKeys[i] = defaults[i];
+            for (int i = 0; i < LaneCount && i < DefaultLaneKeys.Length; i++)
+                laneKeys[i] = DefaultLaneKeys[i];
         }
 
         SyncRealtimeBindings();
@@ -75,7 +78,29 @@ public class KeyboardInputAdapter : MonoBehaviour
         return pressedState[lane];
     }
 
+    /// <summary>
+    /// 讀一份「鍵道 → 實體按鍵」的對照表，不需要實例。
+    /// </summary>
+    /// <remarks>
+    /// 選單那邊（<see cref="SelectionKeyControl"/>）要用**同一份**對照表，而它不能靠
+    /// <see cref="Instance"/>：這支元件掛在 gameplay 的物件上，選曲畫面把那個 root 關掉，
+    /// 那時候它是 null 或關著的。兩邊各自解析一次 JSON 的話，哪天改了鍵位就會變成兩套鍵。
+    ///
+    /// 對照表裡沒指定的鍵道**刻意留成 <c>Key.None</c>**，不補預設：遊玩時那個鍵道也是
+    /// 死的，選單跟著死才是一致的。
+    /// </remarks>
+    public static Key[] LoadLaneKeyMap()
+    {
+        var keys = new Key[LaneCount];
+        if (TryLoadMappingInto(keys, "botton_setting", false)) return keys;
+        for (int i = 0; i < LaneCount && i < DefaultLaneKeys.Length; i++) keys[i] = DefaultLaneKeys[i];
+        return keys;
+    }
+
     private bool TryLoadMappingFromResources(string resourceName)
+        => TryLoadMappingInto(laneKeys, resourceName, debug);
+
+    private static bool TryLoadMappingInto(Key[] target, string resourceName, bool debug)
     {
         try
         {
@@ -99,11 +124,11 @@ public class KeyboardInputAdapter : MonoBehaviour
                 Key k;
                 if (TryParseKeyFromName(e.botton_name, out k))
                 {
-                    laneKeys[id] = k;
+                    target[id] = k;
                 }
                 else
                 {
-                    laneKeys[id] = Key.None;
+                    target[id] = Key.None;
                 }
             }
 
@@ -296,8 +321,11 @@ public class KeyboardInputAdapter : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("kbInput");
+        // 不能因為沒有鍵盤就整段跳過：iPad／手機沒有 Keyboard.current，
+        // 觸控（TouchLaneInput）的事件也是從下面這個佇列進來的。
         var kb = Keyboard.current;
-        if (kb == null || Judgment.JudgmentManager.Instance == null) return;
+        if (Judgment.JudgmentManager.Instance == null) return;
 
         var jm = Judgment.JudgmentManager.Instance;
         float songPos = 0f;
@@ -323,7 +351,9 @@ public class KeyboardInputAdapter : MonoBehaviour
             while (rtBuffer.TryDequeueGameplayEvent(
                 out int lane, out bool isPress, out double eventTimestamp))
             {
-                if ((uint)lane >= LaneCount || laneKeys[lane] == Key.None) continue;
+                // 不看 laneKeys：佇列只會有綁了鍵的道或觸控注入的道，
+                // 觸控的道不一定有綁鍵。
+                if ((uint)lane >= LaneCount) continue;
                 if (isPress)
                     ProcessPress(jm, lane, songPos, judgmentOffset,
                         eventTimestamp, conductor);
@@ -334,7 +364,6 @@ public class KeyboardInputAdapter : MonoBehaviour
 
             for (int lane = 0; lane < LaneCount; lane++)
             {
-                if (laneKeys[lane] == Key.None) continue;
                 if (pressedState[lane] && rtBuffer.IsPressed(lane))
                     jm.TryAutoSoftOnHold(lane, songPos + judgmentOffset);
             }
@@ -342,6 +371,7 @@ public class KeyboardInputAdapter : MonoBehaviour
         }
 
         // Fallback for platforms where the realtime event buffer is absent.
+        if (kb == null) return;
         for (int lane = 0; lane < LaneCount; lane++)
         {
             var key = laneKeys[lane];

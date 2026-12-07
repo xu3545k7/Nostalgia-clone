@@ -165,6 +165,11 @@ public class SongSelectionManager : MonoBehaviour
         /// Null for every ordinary song. See EnsurePreviewOverrideClip.
         /// </summary>
         public AudioClip previewOverrideClip;
+        /// <summary>
+        /// 上面那個 clip 要從哪裡載。曲庫的歌是非同步載入的，所以「要播哪個檔」
+        /// 和「檔案已經在記憶體裡」是兩個時間點，得分兩個欄位存。
+        /// </summary>
+        public string previewOverridePath;
         public bool previewOverrideChecked;
         public Button selectButton;
         public TextMeshProUGUI label;
@@ -229,7 +234,6 @@ public class SongSelectionManager : MonoBehaviour
     [SerializeField] private TextMeshProUGUI currentSongLabel;
     [SerializeField] private TextMeshProUGUI authorLabel;
     [SerializeField] private RectTransform songButtonContainer;
-    [SerializeField] private Button songButtonPrefab;
 
     [Header("Carousel Layout")]
     [SerializeField] private SongPreviewSlot centerSlot;
@@ -242,22 +246,32 @@ public class SongSelectionManager : MonoBehaviour
 
     [Header("Category Carousel")]
     [SerializeField] private RectTransform categoryCarouselRoot;
+    private RecitalCategoryBlind categoryBlind;
     [SerializeField] private TextMeshProUGUI categoryCarouselLabel;
     [SerializeField] private Button previousCategoryButton;
     [SerializeField] private Button nextCategoryButton;
 
-    [Header("Data Settings")]
-    [SerializeField] private string songListResourcePath = "song_list";
-
-    [Header("Auto Discovery (Resources)")]
-    [Tooltip("啟動時從 Resources/songs 掃描 register.json 並合併到歌曲列表。")]
-    [SerializeField] private bool autoDiscoverOnStart = true;
-    [Tooltip("Resources 下自動發現歌曲的根目錄。如 'songs' => Assets/Resources/songs")]
-    [SerializeField] private string autoDiscoverResourcesRoot = "songs";
-
     [Header("Audio Preview")]
     [SerializeField] private AudioSource previewAudioSource;
     [SerializeField] private AudioSource previewPianoAudioSource;
+
+    /// <summary>預覽該在哪個 DSP 時刻繞回開頭。0 = 現在沒有在放。</summary>
+    /// <remarks>
+    /// **為什麼不讓 AudioSource 自己 loop。** 預覽有兩個音源：伴奏和鋼琴。兩邊都開
+    /// <c>loop</c> 的話，Unity 是各自在**自己那支檔案的結尾**繞回去 —— 而這兩支檔案
+    /// 的長度不一樣。實測這個曲庫 20 首有鋼琴軌的曲目，**沒有一首兩軌等長**：常見差
+    /// 1.5～6 秒，Testify 差 33.5 秒。繞第一圈之後鋼琴就和伴奏錯開，而且每繞一圈再
+    /// 錯一次，永遠回不來。
+    ///
+    /// 迴圈點改成由**伴奏**那一軌的長度決定，時間到了兩個音源一起歸零重放。不取兩者
+    /// 的最大或最小：伴奏就是這首歌本身，鋼琴軌是疊在上面的聲部，長出來的是渲染留下
+    /// 的尾巴、短少的那一段本來就是靜音。
+    ///
+    /// 用 DSP 時鐘而不是 <c>AudioSource.time</c>：關掉 loop 之後，檔案播完
+    /// <c>time</c> 會歸零、<c>isPlaying</c> 會變 false —— 分不出「剛放完」和「剛開始」。
+    /// DSP 時鐘是單調的，而且不受畫面更新率影響。
+    /// </remarks>
+    private double previewLoopDsp;
 
     private readonly List<SongOption> songOptions = new List<SongOption>();
     private readonly List<SongOption> allSongOptions = new List<SongOption>();
@@ -267,9 +281,29 @@ public class SongSelectionManager : MonoBehaviour
     private bool pointerOverCategoryCarousel;
     // Runtime-created difficulty selector panel instance
     private GameObject difficultySelectorInstance = null;
+    /// <summary>
+    /// 分類槽的上緣離畫布頂多遠。
+    /// </summary>
+    /// <remarks>
+    /// 260 而不是 430：它<b>可以</b>疊在簾幕下襬上。整排排在布緣底下的那一版，布和
+    /// 分類之間留著一條沒有用的空帶，而那條空帶是整個畫面最貴的垂直空間（曲目卡要
+    /// 的就是它）。疊上去之後分類看起來是掛在布上的東西，而不是布底下另外一層。
+    /// </remarks>
+    private const float CategoryTop = 190f;
+
+    /// <summary>
+    /// 曲目卡整排往下讓多少。
+    /// </summary>
+    /// <remarks>
+    /// 上面多了 160 的簾桿，下面兩塊 216 高的銘牌換成 64 高的一條、讓出 152。分類疊
+    /// 到簾幕上之後又全部省了回來，所以曲目卡回到場景裡作者擺的位置，一格都不用讓。
+    /// </remarks>
+    private const float CarouselDrop = 0f;
+
     private RectTransform recitalToggleRoot;
-    private Image recitalToggleFace;
-    private Outline recitalToggleEdge;
+    private bool recitalToggleReady;
+    private Button recitalToggleButton;
+    private RecitalToggleGlow recitalToggleGlow;
     private TextMeshProUGUI recitalToggleLabel;
     private RectTransform inlineDifficultyListRoot;
     private int currentIndex = 0;
@@ -287,6 +321,74 @@ public class SongSelectionManager : MonoBehaviour
     public bool CanRefreshLibraryNow =>
         selectionPanel != null && selectionPanel.activeInHierarchy &&
         !difficultyLaunchInProgress && !carouselTransitioning && !settingsGameplayPreviewRunning;
+    /// <summary>
+    /// 現在能不能用鍵盤（MIDI）操作這個畫面。
+    /// </summary>
+    /// <remarks>
+    /// 擋掉的條件和滑鼠那條路一致：面板關著、正在啟動一首歌、轉盤正在轉場、
+    /// 設定預覽正在跑，以及任何蓋在上面的全畫面覆蓋層 —— 譜面檢視器和樂譜書
+    /// 開著的時候滾輪會被擋（見 Update 開頭那一排），鍵盤沒有理由例外。
+    /// </remarks>
+    public bool AcceptsKeyboardNavigation => KeyboardSurfaceReady && !carouselTransitioning;
+
+    /// <summary>
+    /// 能不能用鍵盤**捲動**。和 <see cref="AcceptsKeyboardNavigation"/> 只差一件事：
+    /// 轉盤正在轉不算擋。
+    /// </summary>
+    /// <remarks>
+    /// 滾輪本來就是這樣：<c>HandleCarouselWheel</c> 把轉動中的刻度累進到吸附目標
+    /// （<c>CarouselScroller.Nudge</c> 的 <c>maxQueuedSteps</c> 就是為此而存在），
+    /// 所以滾輪可以一直轉。鍵盤走同一個 <c>NudgeCarousel</c>，卻被 transitioning
+    /// 擋在外面 —— 結果是**刷鍵只走一格、按住也只走一格**：第一下讓轉盤開始轉，
+    /// 之後整串音全部被丟掉。這就是「用琴刷過去沒反應」的真正原因。
+    ///
+    /// 決定與切模式仍然要等轉盤停下來（那兩個會開新畫面，而且是不可逆的），
+    /// 所以這條只放行捲動。
+    /// </remarks>
+    public bool AcceptsKeyboardScroll => KeyboardSurfaceReady;
+
+    /// <summary>上面兩條共用的部分：這個畫面在前面、沒有別的東西蓋著。</summary>
+    private bool KeyboardSurfaceReady =>
+        carouselInitialized && selectionPanel != null && selectionPanel.activeInHierarchy &&
+        !difficultyLaunchInProgress && !settingsGameplayPreviewRunning &&
+        !(ChartOverviewViewer.Instance != null && ChartOverviewViewer.Instance.IsOpen) &&
+        !SongScoreBookOverlay.IsOpen && !SyllabusBookOverlay.IsOpen &&
+        !RatingDetailOverlay.IsOpen && !MidiSweepCalibrationOverlay.IsOpen;
+
+    /// <summary>分類選單（抽屜）現在拉下來了嗎。</summary>
+    public bool CategoryMenuOpen => groupingBar.IsBuilt && groupingBar.IsPopupOpen;
+
+    /// <summary>鍵盤：拉下／收起分類選單。</summary>
+    public void SetCategoryMenuOpen(bool open)
+    {
+        if (!groupingBar.IsBuilt) return;
+        groupingBar.SetPopupOpen(open);
+    }
+
+    /// <summary>鍵盤：上一個／下一個分類。和分類列上的箭頭走同一條路。</summary>
+    public void StepCategoryFromKeyboard(int direction)
+    {
+        if (!groupingBar.IsBuilt || direction == 0) return;
+        groupingBar.Step(direction);
+    }
+
+    /// <summary>鍵盤捲動。和滾輪走同一條路，所以慣性與吸附完全一致。</summary>
+    public void NudgeFromKeyboard(int steps) => NudgeCarousel(steps);
+
+    /// <summary>鍵盤：演奏會 ↔ 練習。走的是畫面上那顆開關同一條路。</summary>
+    /// <remarks>
+    /// 不另外寫一份邏輯：鎖住的教學曲要發出那一聲悶響、切回練習要把練習室打開，
+    /// 這些都在 <see cref="ToggleRecitalMode"/> 裡，複製一份遲早會長歪。
+    /// </remarks>
+    public void ToggleRecitalFromKeyboard() => ToggleRecitalMode();
+
+    /// <summary>鍵盤確認：選中現在停在中央的那一首。</summary>
+    public void ConfirmFromKeyboard()
+    {
+        if (songOptions == null || songOptions.Count == 0) return;
+        SelectSong(Mathf.Clamp(currentIndex, 0, songOptions.Count - 1));
+    }
+
     private bool carouselInitialized = false;
     private bool carouselTransitioning;
     private bool difficultyLaunchInProgress;
@@ -350,6 +452,7 @@ public class SongSelectionManager : MonoBehaviour
     private readonly ChartAnalysisPanel analysisPanel = new ChartAnalysisPanel();
     private Coroutine analysisRoutine;
     private SongSelectionAtmosphere selectionAtmosphere;
+    private SelectionRail rail;
 
     private const string GroupingModePrefsKey = "song_grouping_mode";
     private const string UnknownLevelCategory = "?";
@@ -377,7 +480,21 @@ public class SongSelectionManager : MonoBehaviour
     {
         SettingsManager.LanguageChanged -= HandleLanguageChanged;
         SongDifficultyStrip.PreferenceChanged -= RestoreSelectionAtmosphereDifficulty;
+        PlayerSlots.Changed -= HandlePlayerChanged;
         if (Instance == this) Instance = null;
+    }
+
+    /// <summary>
+    /// 換人了：畫面上每一個「屬於某個人」的東西都要重讀。
+    /// </summary>
+    /// <remarks>
+    /// 掛在事件上而不是叫呼叫端記得 —— 換人的入口不只一個（資料卡、之後的檢定頁），
+    /// 而漏掉一處的症狀是**看到上一個人的成績**，那比沒更新更糟。
+    /// </remarks>
+    private void HandlePlayerChanged()
+    {
+        if (rail != null) rail.RefreshRecord();
+        UpdateCarouselVisuals(false);
     }
 
     private void HandleLanguageChanged(AppLanguage _)
@@ -405,6 +522,38 @@ public class SongSelectionManager : MonoBehaviour
 
         ApplyClassicalBookTheme();
         selectionAtmosphere = SongSelectionAtmosphere.Attach(selectionPanel);
+        // 左右下角那兩塊銘牌：左邊是演奏者本人（頭像、評分、評語），右邊是評分
+        // 明細和上次挑戰。那兩個角落原本是 44% 的裸照片。
+        // 最上面那條簾桿：左邊回練習室、中間玩家的實力評分（同時是改名／換頭像的
+        // 入口）、右邊設定。簷幕掛在它下面。
+        //
+        // **左右下角那兩塊 780x216 的銘牌已經拿掉。** 它們原本裝的是同一份評分的細
+        // 項，而評分搬到桿上之後那兩塊就只剩外框；下緣改成兩條 64 高的入口（左檢
+        // 定、右評分明細），讓出 152 給曲目卡。
+        rail = SelectionRail.Attach(selectionPanel.GetComponent<RectTransform>(), this);
+        // 桿要壓在房間上面，但在**場景裡那些控制項**（設定鈕）下面。
+        //
+        // 場景物件的 sibling index 全部排在執行期才加進去的物件<b>前面</b>，而桿是
+        // 執行期加的 —— 不調順序的話，那塊不透明的銅帶會把設定鈕整顆蓋掉（實機上
+        // 就是這樣：桿的右端空著，按也按不到）。氛圍層之後一格，剛好夾在房間照片
+        // 和所有場景控制項之間。
+        if (rail != null && selectionAtmosphere != null)
+            rail.transform.SetSiblingIndex(selectionAtmosphere.transform.GetSiblingIndex() + 1);
+        PlayerSlots.Changed += HandlePlayerChanged;
+        // 左上角曾經還有一塊 430x116 的徽章（頭像、名字、評分）。它被拿掉了，因為
+        // 左下這塊牌已經把同樣的東西講完而且講得更完整 —— 同一個畫面上同一件事寫
+        // 兩次不是強調，是沒收拾。而且它的錨點在左邊、分組鈕的錨點在中間，畫面一
+        // 窄就一定會疊在一起（5:4 的邏輯畫布只有 2148 寬，分組鈕會跑到 x=228，整個
+        // 壓進徽章裡）。
+        //
+        // 改名和換頭像的入口跟著搬到左邊那塊牌的肖像上 —— 點自己的臉去改自己的
+        // 臉，比藏在設定第二十六列裡好找，而設定頁的索引是寫死的、插一列會把後面
+        // 全部推掉。
+        // 頭像餵給那塊牌。圖在存檔的時候就切成圓的了，所以直接填滿內壁。
+        // 左下角那一條檢定 —— 不是那塊被拿掉的徽章的翻版。它和分組鈕的碰撞
+        // 是照那次的教訓一開始就算好的：它量實際畫布寬度，窄到放不下就縮成一枚和右
+        // 上設定書籤同尺寸的書籤（見 SyllabusPlaque）。
+        SyllabusPlaque.Attach(selectionPanel.GetComponent<RectTransform>());
         RefreshRecitalToggle();
 
         LoadSongOptions();
@@ -417,6 +566,31 @@ public class SongSelectionManager : MonoBehaviour
         UpdateCarouselVisuals();
         ShowSelection();
         RuntimeSongLibraryPanel.Attach(this, selectionPanel);
+        // MIDI 鍵盤操作 ＋ 畫面下緣的區域條。
+        SelectionKeyControl.Attach(this, selectionPanel);
+
+        // 考程在曲庫載完之後就編定，不是等玩家翻開考程書才編。
+        //
+        // 不先編的話，左上那塊牌和練習室那塊牌在第一次開遊戲時會印「曲庫不足」——
+        // 而真正的原因是「還沒編」。一塊說謊的牌比一塊空的牌糟。成本是換了曲庫才
+        // 付一次（見 SyllabusCourses.LibraryStamp），而且攤在好幾個 frame 上。
+        if (SyllabusCourses.NeedsDraft(this))
+            StartCoroutine(SyllabusCourses.DraftRoutine(this, null));
+
+        // 第一次開遊戲：先選語言，再請他報上名來。
+        //
+        // 語言在前面，因為報上名來那張卡自己是用某一種語言寫的 —— 看不懂的人只會
+        // 看到一句看不懂的話加一個輸入框。選完語言才問名字，那張卡就是用他剛挑的
+        // 語言建起來的。
+        //
+        // 名字則是因為畫面上開始有「演奏者資料」「你的評分」「上次挑戰」之後，那個
+        // 「你」必須有名字 —— 一塊寫著「演奏者」的銘牌和一塊空白的銘牌一樣沒有份量。
+        // 名字只留在這台電腦上，和成績、評分同一個位置（見 PlayerProfile）。
+        LanguageChoiceCard.ShowIfFirstRun(() =>
+            PlayerProfileCard.ShowIfNew(() =>
+            {
+                if (rail != null) rail.RefreshRecord();
+            }));
     }
 
     private void ApplyClassicalBookTheme()
@@ -554,6 +728,13 @@ public class SongSelectionManager : MonoBehaviour
         return IsTutorialOption(option, out _);
     }
 
+    /// <summary>這一首是不是新手教學的課程。</summary>
+    /// <remarks>
+    /// 練習室要把教學課程從一般曲目裡分出來（它們是課，不是曲子），判斷的依據必須
+    /// 和選曲畫面一致 —— 那裡靠的是 TutorialSession 認得出這份譜，不是看分類名。
+    /// </remarks>
+    public static bool IsTutorialSong(SongOption option) => IsTutorialOption(option);
+
     private static List<SongOption> VariantsOf(SongOption group)
     {
         if (group == null) return null;
@@ -644,47 +825,99 @@ public class SongSelectionManager : MonoBehaviour
         if (categoryCarouselRoot == null)
         {
             GameObject rootObject = new GameObject("CategoryCarousel", typeof(RectTransform),
-                typeof(CanvasRenderer), typeof(Image), typeof(Outline), typeof(EventTrigger));
+                typeof(CanvasRenderer), typeof(Image), typeof(Shadow), typeof(EventTrigger));
             rootObject.layer = selectionPanel.layer;
             categoryCarouselRoot = rootObject.GetComponent<RectTransform>();
             categoryCarouselRoot.SetParent(selectionPanel.transform, false);
-            categoryCarouselRoot.anchorMin = new Vector2(0.30f, 1f);
-            categoryCarouselRoot.anchorMax = new Vector2(0.70f, 1f);
+            // 固定尺寸，不是螢幕的百分比。
+            //
+            // 面板原本被鎖成正方形，所以這條用分數錨點量出來的寬度會**隨螢幕變寬
+            // 而變窄**（16:9 佔螢幕 22.5%、21:9 只剩 17.1%）—— 整條頁首因此永遠只
+            // 有畫面中間一小截，兩側是大片裸照片。改成固定 1180 之後，可見的分類
+            // 數從 1.67 個變成 3.3 個。
+            //
+            // 高度 58 換算成實體像素是 43.5，剛好在 44 的觸控門檻底下；加到 76。
+            categoryCarouselRoot.anchorMin = new Vector2(0.5f, 1f);
+            categoryCarouselRoot.anchorMax = new Vector2(0.5f, 1f);
             categoryCarouselRoot.pivot = new Vector2(0.5f, 1f);
-            categoryCarouselRoot.anchoredPosition = new Vector2(0f, -72f);
-            categoryCarouselRoot.sizeDelta = new Vector2(0f, 58f);
+            // 分類離開簾桿，落到簾幕底下。
+            //
+            // 它是「要讀的東西」不是桿上的五金 —— 掛在桿上的時候它和旁邊四顆按鈕
+            // 同高同色，讀起來是第六顆鈕，但它其實是一個顯示器。位置：簾桿 160 +
+            // 簷幕約 250，所以 430 是它剛好落在布緣底下的第一個位置。
+            categoryCarouselRoot.anchoredPosition = new Vector2(0f, -CategoryTop);
+            // 從 1180 收到 860：一條分類名不需要這麼寬，而模式鈕改成漏斗圖示之後
+            // 又省下 180。槽越寬，它就越像一條橫在畫面中央的帶子。
+            categoryCarouselRoot.sizeDelta = new Vector2(640f, 76f);
 
+            // 這一塊的質感留著 —— 使用者要拿掉的是**捲簾的布**（RecitalCategoryBlind
+            // 的 Cloth／RailLeft／RailRight／Batten），不是這塊槽。兩個都是深色方板、
+            // 一個套著另一個，所以從截圖上分不出來；分辨的方法是量外框：布 960 寬、
+            // 兩側有 7 寬的金立框，槽只有 640 寬而且沒有金框。
             Image background = rootObject.GetComponent<Image>();
-            background.sprite = ClassicalBookUITheme.GetPaperTextureSprite();
-            background.type = Image.Type.Tiled;
-            background.color = new Color(0.16f, 0.07f, 0.035f, 0.96f);
-            Outline outline = rootObject.GetComponent<Outline>();
-            outline.effectColor = ClassicalBookUITheme.Gold;
-            outline.effectDistance = new Vector2(2f, -2f);
+            // gain 從 3.5 改 4.5：紙場的雲收小之後整場的 sd 從 0.0214 掉到 0.0172
+            // （見 ClassicalBookUITheme 的 cloud 註解），這塊板上的紋路跟著從 3.87
+            // 級掉到 3.11 級 —— 深色面低於 4 級就只剩 dither。4.5 補回 4.00 級，
+            // 零 clip。
+            ClassicalBookUITheme.ApplyDarkSurface(background,
+                new Color(0.13f, 0.055f, 0.028f, 0.97f), ClassicalBookUITheme.Surface.Paper, 4.5f);
+            // 金框拿掉 —— 一圈金線是「這塊會動」的訊號，而這一塊是顯示器。改成凹
+            // 槽：上緣一條暗線是內陰影，下緣一條亮線是槽底受光，所以它讀起來是挖
+            // 進去的，不是浮上來的。
+            //
+            // 外影用 Shadow 一份，不是 Outline 四份。Outline 畫的是上下左右各一份
+            // 偏移的副本 —— 底是平鋪的紙紋，所以上緣那兩份疊出來的是糊掉的紙紋，
+            // 而上緣本來就有 SlotEdge 的暗線在做內陰影了，兩個互相打。
+            Shadow drop = rootObject.GetComponent<Shadow>();
+            drop.effectColor = new Color(0f, 0f, 0f, 0.55f);
+            drop.effectDistance = new Vector2(0f, -3f);
+            SlotEdge(categoryCarouselRoot, 1f, new Color(0.02f, 0.01f, 0.005f, 0.85f));
+            SlotEdge(categoryCarouselRoot, 0f, new Color(0.42f, 0.33f, 0.18f, 0.9f));
 
-            previousCategoryButton = CreateCategoryButton(categoryCarouselRoot, "PreviousCategory", "<", true);
-            nextCategoryButton = CreateCategoryButton(categoryCarouselRoot, "NextCategory", ">", false);
+            previousCategoryButton = CreateCategoryButton(categoryCarouselRoot, "PreviousCategory", true);
+            nextCategoryButton = CreateCategoryButton(categoryCarouselRoot, "NextCategory", false);
 
             GameObject labelObject = new GameObject("CategoryLabel", typeof(RectTransform),
                 typeof(CanvasRenderer), typeof(TextMeshProUGUI));
             labelObject.layer = rootObject.layer;
             RectTransform labelRect = labelObject.GetComponent<RectTransform>();
             labelRect.SetParent(categoryCarouselRoot, false);
-            labelRect.anchorMin = new Vector2(0.14f, 0f);
-            labelRect.anchorMax = new Vector2(0.86f, 1f);
+            labelRect.anchorMin = new Vector2(0.03f, 0f);
+            labelRect.anchorMax = new Vector2(0.97f, 1f);
             labelRect.offsetMin = new Vector2(8f, 4f);
             labelRect.offsetMax = new Vector2(-8f, -4f);
             categoryCarouselLabel = labelObject.GetComponent<TextMeshProUGUI>();
             categoryCarouselLabel.alignment = TextAlignmentOptions.Center;
             categoryCarouselLabel.enableAutoSizing = true;
-            categoryCarouselLabel.fontSizeMin = 17f;
-            categoryCarouselLabel.fontSizeMax = 27f;
+            // 收小一階：槽窄了之後 27 級的字把整條塔滿，讀起來是標題不是顯示器。
+            categoryCarouselLabel.fontSizeMin = 15f;
+            categoryCarouselLabel.fontSizeMax = 21f;
             categoryCarouselLabel.fontStyle = FontStyles.Bold | FontStyles.SmallCaps;
             categoryCarouselLabel.color = ClassicalBookUITheme.ParchmentLight;
             categoryCarouselLabel.raycastTarget = false;
         }
 
         EnsureRecitalToggle();
+        // 簷幕要壓在曲目卡上面，分類列再壓在簷幕上面。
+        //
+        // 場景裡作者擺的曲目卡 sibling index 比執行期才加的氛圍包高，所以簷
+        // 幕留在氛圍裡的話，中央那張卡會把布挖掉一塊直角矩形，透過它看到
+        // 的就是房間照片。台口的簷幕要在舞台上所有東西前面。
+        //
+        // 順序寫在這裡而不是建立的地方，是因為這支式子每次重建分類列都會跑
+        // 一次，兩行連著寫才不會被後面那一行推翻。
+        if (selectionAtmosphere != null && selectionAtmosphere.Valance != null)
+            selectionAtmosphere.Valance.SetAsLastSibling();
+
+        // 分類收進捲簾裡：平常只留一條拉繩，拉一下才從上面那條白樺
+        // 底下捲出來。和練習室的篩選抽屜同一個手勢。
+        //
+        // Attach 會把 categoryCarouselRoot 改掛到簾子底下，所以接下來要排到最上層的
+        // 是簾子，槽本身的 SetAsLastSibling 現在只在簾子內部生效。
+        categoryBlind = RecitalCategoryBlind.Attach(
+            selectionPanel.GetComponent<RectTransform>(), categoryCarouselRoot,
+            CategoryTop, categoryCarouselRoot.sizeDelta.y);
+        if (categoryBlind != null) categoryBlind.transform.SetAsLastSibling();
         categoryCarouselRoot.SetAsLastSibling();
         if (recitalToggleRoot != null) recitalToggleRoot.SetAsLastSibling();
         if (previousCategoryButton != null)
@@ -726,65 +959,54 @@ public class SongSelectionManager : MonoBehaviour
     /// side when the song starts. That is the whole feedback: no dialog, no
     /// caption -- you prepare in one room and perform in the other.
     /// </remarks>
+    /// <summary>
+    /// 演奏會開關已經退場，改由簾桿最左那顆「前往練習模式」代替。
+    /// </summary>
+    /// <remarks>
+    /// 它本來是一顆 on/off 的開關，掛在報頭右端。但在演奏廳這個畫面上，關掉演奏會
+    /// 等於<b>離開這個房間</b> —— 那是一個去處，不是一個狀態，所以它該長得像一扇
+    /// 門、放在桿的左端（離「挑歌」最遠的地方），而不是一個和分類並排的切換。
+    ///
+    /// 方法留成空殼而不是整段刪掉：<c>EnsureRecitalToggle</c> 和
+    /// <c>RefreshRecitalToggle</c> 加起來在八個地方被呼叫，而它們每一個都已經檢查過
+    /// null。留一個不做事的空殼，比在八個呼叫點各拆一次安全。
+    /// </remarks>
     private void EnsureRecitalToggle()
     {
-        if (selectionPanel == null || categoryCarouselRoot == null) return;
-        if (recitalToggleRoot == null)
-        {
-            GameObject rootObject = new GameObject("RecitalToggle", typeof(RectTransform),
-                typeof(CanvasRenderer), typeof(Image), typeof(Outline), typeof(Button));
-            rootObject.layer = selectionPanel.layer;
-            recitalToggleRoot = rootObject.GetComponent<RectTransform>();
-            recitalToggleRoot.SetParent(selectionPanel.transform, false);
-            // 貼著分類條的右緣，同一個高度、同一條基線。
-            recitalToggleRoot.anchorMin = new Vector2(0.705f, 1f);
-            recitalToggleRoot.anchorMax = new Vector2(0.815f, 1f);
-            recitalToggleRoot.pivot = new Vector2(0.5f, 1f);
-            recitalToggleRoot.anchoredPosition = new Vector2(0f, -72f);
-            recitalToggleRoot.sizeDelta = new Vector2(0f, 58f);
-
-            recitalToggleFace = rootObject.GetComponent<Image>();
-            recitalToggleFace.sprite = ClassicalBookUITheme.GetPaperTextureSprite();
-            recitalToggleFace.type = Image.Type.Tiled;
-            recitalToggleEdge = rootObject.GetComponent<Outline>();
-            recitalToggleEdge.effectDistance = new Vector2(2f, -2f);
-
-            GameObject labelObject = new GameObject("RecitalLabel", typeof(RectTransform),
-                typeof(CanvasRenderer), typeof(TextMeshProUGUI));
-            labelObject.layer = rootObject.layer;
-            RectTransform labelRect = labelObject.GetComponent<RectTransform>();
-            labelRect.SetParent(recitalToggleRoot, false);
-            labelRect.anchorMin = Vector2.zero;
-            labelRect.anchorMax = Vector2.one;
-            labelRect.offsetMin = new Vector2(8f, 4f);
-            labelRect.offsetMax = new Vector2(-8f, -4f);
-            recitalToggleLabel = labelObject.GetComponent<TextMeshProUGUI>();
-            recitalToggleLabel.alignment = TextAlignmentOptions.Center;
-            recitalToggleLabel.enableAutoSizing = true;
-            recitalToggleLabel.fontSizeMin = 13f;
-            recitalToggleLabel.fontSizeMax = 21f;
-            recitalToggleLabel.fontStyle = FontStyles.Bold | FontStyles.SmallCaps;
-            recitalToggleLabel.raycastTarget = false;
-
-            Button button = rootObject.GetComponent<Button>();
-            button.targetGraphic = recitalToggleFace;
-            button.transition = Selectable.Transition.None;
-            button.onClick.AddListener(ToggleRecitalMode);
-            // 教學曲會把開關鎖成課程規定的樣子，所以換卡片時要重畫。
-            OnSelectionChanged += _ => RefreshRecitalToggle();
-        }
-
-        RefreshRecitalToggle();
     }
 
+    /// <summary>
+    /// 模式開關：演奏會 ↔ 練習。它同時也是練習室的入口。
+    /// </summary>
+    /// <remarks>
+    /// 兩個模式各自是一個空間，不是一個勾選框 —— 轉到練習就該進練習室（那裡才有
+    /// 速度、看譜面、難點這些東西），轉回演奏會就回到這張選曲轉盤。所以入口不另外
+    /// 做一顆按鈕，就是這一顆。
+    /// </remarks>
     private void ToggleRecitalMode()
     {
         SettingsManager settings = SettingsManager.Instance;
         if (settings == null) return;
         // 教學曲的模式由課程決定，開關鎖住。
-        if (IsTutorialOption(GetSelectedSong())) return;
-        settings.SetRecitalMode(!settings.RecitalMode);
+        if (IsTutorialOption(GetSelectedSong()))
+        {
+            // 「按不動」也要有回應。沒有聲音的話，使用者只會以為自己沒按到。
+            UiSfx.Denied();
+            return;
+        }
+        bool recital = !settings.RecitalMode;
+        UiSfx.Toggle(recital);
+        settings.SetRecitalMode(recital);
         RefreshRecitalToggle();
+
+        if (recital)
+        {
+            if (PracticeRoomScreen.Instance != null) PracticeRoomScreen.Instance.Close();
+        }
+        else
+        {
+            PracticeRoomScreen.Open();
+        }
     }
 
     /// <summary>Puts the switch, and the room behind it, in step with the setting.</summary>
@@ -795,61 +1017,144 @@ public class SongSelectionManager : MonoBehaviour
         bool locked = IsTutorialOption(GetSelectedSong(), out TutorialSession.RecitalRule rule);
         if (locked) on = rule == TutorialSession.RecitalRule.Always;
 
-        if (recitalToggleFace != null)
-            recitalToggleFace.color = on
-                ? new Color(0.28f, 0.14f, 0.055f, 0.98f)
-                : new Color(0.16f, 0.07f, 0.035f, 0.96f);
-        if (recitalToggleEdge != null)
-            recitalToggleEdge.effectColor = on
-                ? ClassicalBookUITheme.Gold
-                : new Color(ClassicalBookUITheme.Gold.r * 0.45f, ClassicalBookUITheme.Gold.g * 0.45f,
-                    ClassicalBookUITheme.Gold.b * 0.45f, 1f);
+        // 鎖住就真的按不動：上一版只是把字調淡，滑鼠移上去照樣有反應、點下去也
+        // 照樣接受，只是什麼都不會發生。
+        // 鎖住的時候**不**把 interactable 關掉。
+        //
+        // 關掉的話 uGUI 根本不會把點擊送進來，連「按不動」那一聲都發不出去 ——
+        // 使用者只會覺得自己沒點到。改成照收點擊、在 ToggleRecitalMode 開頭擋下
+        // 來並回一聲悶響，整顆的變暗由 RecitalToggleGlow 負責。
+        if (recitalToggleButton != null) recitalToggleButton.interactable = true;
+
         if (recitalToggleLabel != null)
         {
+            // 文案配合 20 級的固定字級收短，不然括號那兩個長的會被收尾。
+            // 牌面可用寬度是 (0.815−0.705)×1440 − 16 ≈ 142 單位，20 級的大寫拉丁
+            // 字平均 0.6em，所以英文最多放得下十一、二個字元 —— 「RECITAL · LESSON」
+            // 要 196，一定會被收尾。鎖住這件事已經由「按不動＋整顆變暗」講了，英
+            // 文就不重複講一次。
             recitalToggleLabel.text = !locked
-                ? Localize.T("演奏會模式", "演奏会模式", "RECITAL")
+                ? Localize.T("演奏會", "演奏会", "RECITAL")
                 : rule == TutorialSession.RecitalRule.Always
-                    ? Localize.T("演奏會（課程）", "演奏会（课程）", "RECITAL (LESSON)")
+                    ? Localize.T("演奏會·課程", "演奏会·课程", "RECITAL")
                     : rule == TutorialSession.RecitalRule.Partly
-                        ? Localize.T("依課程切換", "依课程切换", "BY LESSON")
-                        : Localize.T("一般（課程）", "一般（课程）", "STANDARD (LESSON)");
-            recitalToggleLabel.color = on
-                ? new Color(1f, 0.88f, 0.62f, 1f)
-                : new Color(0.62f, 0.55f, 0.45f, 1f);
-            // 鎖住的時候淡一點，看得出來按不動。
-            if (locked) recitalToggleLabel.color *= new Color(1f, 1f, 1f, 0.7f);
+                        ? Localize.T("依課程", "依课程", "BY LESSON")
+                        : Localize.T("一般·課程", "一般·课程", "STANDARD");
             ClassicalBookUITheme.ApplyLocalizedFont(recitalToggleLabel);
         }
 
-        if (selectionAtmosphere != null) selectionAtmosphere.SetRecitalRoom(on);
+        // 顏色、滑過、按下、鎖住全部交給元件走同一條曲線。
+        //
+        // ready 只在**開關真的存在**之後才算數：Start 會在建出開關之前先叫一次
+        // RefreshRecitalToggle，那一次如果就把旗標設起來，第一次畫的時候反而會演
+        // 一段 160ms 的開關動畫，而且房間會無緣無故淡一次。
+        bool first = !recitalToggleReady;
+        if (recitalToggleGlow != null)
+        {
+            recitalToggleGlow.SetState(on, locked, first);
+            recitalToggleReady = true;
+        }
+
+        if (selectionAtmosphere != null)
+        {
+            selectionAtmosphere.SetRecitalRoom(on, first);
+            // 簷幕跟著房間走：台口的布只在演奏會模式有意義。
+            selectionAtmosphere.SetValanceVisible(on);
+        }
     }
 
-    private Button CreateCategoryButton(RectTransform parent, string objectName, string caption, bool left)
+    /// <summary>分類槽的上下兩條邊：上緣暗（內陰影）、下緣亮（槽底受光）。</summary>
+    private static void SlotEdge(RectTransform slot, float side, Color colour)
+    {
+        var edge = new GameObject("SlotEdge", typeof(RectTransform), typeof(CanvasRenderer),
+            typeof(Image));
+        edge.layer = slot.gameObject.layer;
+        var rect = edge.GetComponent<RectTransform>();
+        rect.SetParent(slot, false);
+        rect.anchorMin = new Vector2(0f, side);
+        rect.anchorMax = new Vector2(1f, side);
+        rect.pivot = new Vector2(0.5f, side);
+        rect.anchoredPosition = Vector2.zero;
+        rect.sizeDelta = new Vector2(0f, side > 0.5f ? 3f : 2f);
+        Image image = edge.GetComponent<Image>();
+        image.color = colour;
+        image.raycastTarget = false;
+    }
+
+    /// <summary>
+    /// 離開演奏廳、回練習室。簾桿最左那顆按的就是這個。
+    /// </summary>
+    /// <remarks>
+    /// 語意和舊的開關關掉時一樣（設定改掉、練習室蓋上來），只是它現在是一個明確的
+    /// 去處而不是一個狀態的另一半。
+    /// </remarks>
+    public void LeaveForPracticeRoom()
+    {
+        SettingsManager settings = SettingsManager.Instance;
+        // 教學曲的模式由課程決定，不讓它被這顆按鈕推翻。
+        if (IsTutorialOption(GetSelectedSong()))
+        {
+            UiSfx.Denied();
+            return;
+        }
+        UiSfx.Toggle(false);
+        if (settings != null) settings.SetRecitalMode(false);
+        RefreshRecitalToggle();
+        PracticeRoomScreen.Open();
+    }
+
+    private Button CreateCategoryButton(RectTransform parent, string objectName, bool left)
     {
         GameObject buttonObject = new GameObject(objectName, typeof(RectTransform),
             typeof(CanvasRenderer), typeof(Image), typeof(Button));
         buttonObject.layer = parent.gameObject.layer;
+        // 和桿上那幾顆同一種鑄板：斜接的黃銅、有方向性的鎏金線腳、四角鉚釘。平色
+        // 加一圈外框的那一版在這間房裡讀起來像沒做完。
+        ClassicalBookUITheme.StylePlate(buttonObject.GetComponent<Image>(), false);
         RectTransform rect = buttonObject.GetComponent<RectTransform>();
         rect.SetParent(parent, false);
-        rect.anchorMin = new Vector2(left ? 0f : 0.86f, 0f);
-        rect.anchorMax = new Vector2(left ? 0.14f : 1f, 1f);
-        rect.offsetMin = new Vector2(4f, 4f);
-        rect.offsetMax = new Vector2(-4f, -4f);
+        // 箭頭放在槽**外面**。
+        //
+        // 放在裡面的時候它們和分類名共用同一塊底，所以整條讀起來是一顆很寬的按鈕；
+        // 移出來之後「要讀的」（槽）和「要按的」（兩顆鈕）就分開了。
+        //
+        // **尺寸寫死、釘在槽緣，不是槽寬的分數。** 原本是 ±0.062 的跨距，那是照
+        // 1180 寬的槽算出來的 73 單位。槽後來收到 640，同一組分數只剩 31.7 寬 ——
+        // 比牌面九宮切片的下限 40 還窄，於是 uGUI 把左右兩條鎏金線腳等比壓小、中間
+        // 的凹面歸零（見 <see cref="ClassicalBookUITheme.StylePlate"/>）：實機上那
+        // 兩顆是糊掉的銅片，不是牌子。改成釘在槽緣加固定尺寸之後，槽寬再改幾次都
+        // 不會再把它們壓扁。
+        rect.anchorMin = rect.anchorMax = new Vector2(left ? 0f : 1f, 0.5f);
+        rect.pivot = new Vector2(left ? 1f : 0f, 0.5f);
+        rect.anchoredPosition = new Vector2(
+            left ? -SongGroupingBar.SideButtonGap : SongGroupingBar.SideButtonGap, 0f);
+        rect.sizeDelta = new Vector2(SongGroupingBar.SideButtonWidth,
+            SongGroupingBar.SideButtonHeight);
 
-        GameObject textObject = new GameObject("Label", typeof(RectTransform),
-            typeof(CanvasRenderer), typeof(TextMeshProUGUI));
-        textObject.layer = buttonObject.layer;
-        RectTransform textRect = textObject.GetComponent<RectTransform>();
-        textRect.SetParent(rect, false);
-        textRect.anchorMin = Vector2.zero;
-        textRect.anchorMax = Vector2.one;
-        textRect.offsetMin = Vector2.zero;
-        textRect.offsetMax = Vector2.zero;
-        TextMeshProUGUI label = textObject.GetComponent<TextMeshProUGUI>();
-        label.text = caption;
-        label.alignment = TextAlignmentOptions.Center;
-        label.fontSize = 24f;
-        label.raycastTarget = false;
+        // **箭頭是畫出來的，不是打出來的。**
+        //
+        // 原本是一個 24 級的 "&lt;" 和 "&gt;"。那是數學符號：筆畫比周圍的鎏金線腳
+        // 細得多，又吊在數學軸上而不是字框中央，所以它在一塊有厚度的銅牌上永遠讀
+        // 成「貼了一個字」。這個畫面上每一個圖示（漏斗、勾、月桂、難度寶石）都是
+        // 畫的，而曲目卡上下那兩顆用的就是同一支箭頭 —— 那兩顆和這兩顆做的是同一
+        // 件事（往前一個、往後一個），本來就該是同一個形狀。
+        GameObject faceObject = new GameObject("Arrow", typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(ClassicalArrowGraphic));
+        faceObject.layer = buttonObject.layer;
+        RectTransform faceRect = faceObject.GetComponent<RectTransform>();
+        faceRect.SetParent(rect, false);
+        faceRect.anchorMin = faceRect.anchorMax = new Vector2(0.5f, 0.5f);
+        faceRect.pivot = new Vector2(0.5f, 0.5f);
+        faceRect.anchoredPosition = Vector2.zero;
+        // 正方形：箭頭是在自己那塊區域裡按比例排點的，區域扁了箭頭就跟著扁。
+        // 26 正好落在牌面的凹面（72 − 線腳 40 ＝ 32 寬）裡，四周各留 3。
+        faceRect.sizeDelta = new Vector2(26f, 26f);
+        ClassicalArrowGraphic arrow = faceObject.GetComponent<ClassicalArrowGraphic>();
+        arrow.Direction = left
+            ? ClassicalArrowGraphic.Facing.Left
+            : ClassicalArrowGraphic.Facing.Right;
+        arrow.color = new Color(0.94f, 0.76f, 0.34f, 1f);
+        arrow.raycastTarget = false;
 
         Button button = buttonObject.GetComponent<Button>();
         ClassicalBookUITheme.StyleButton(button);
@@ -1343,6 +1648,16 @@ public class SongSelectionManager : MonoBehaviour
         if (centerSlot?.root != null) centerBookRestPosition = centerSlot.root.anchoredPosition;
         if (leftSlot?.root != null) leftBookRestPosition = leftSlot.root.anchoredPosition;
         if (rightSlot?.root != null) rightBookRestPosition = rightSlot.root.anchoredPosition;
+
+        // 整排往下讓，讓出簾桿與簾幕的高度（見 CarouselDrop）。在這裡調而不是去改
+        // 場景裡那三個 slot：場景是作者擺的姿勢，而這一段位移是版面的決定 —— 混在
+        // 一起的話，日後有人在場景裡挪一下卡片，就再也看不出偏移是誰加的。
+        centerBookRestPosition.y -= CarouselDrop;
+        leftBookRestPosition.y -= CarouselDrop;
+        rightBookRestPosition.y -= CarouselDrop;
+        if (centerSlot?.root != null) centerSlot.root.anchoredPosition = centerBookRestPosition;
+        if (leftSlot?.root != null) leftSlot.root.anchoredPosition = leftBookRestPosition;
+        if (rightSlot?.root != null) rightSlot.root.anchoredPosition = rightBookRestPosition;
         bookRestPoseCached = true;
 
         // The authored left/right rest positions define one "song" of travel.
@@ -2124,6 +2439,12 @@ public class SongSelectionManager : MonoBehaviour
 
     void Update()
     {
+        // **排在所有 return 前面。** 底下的早退有一整排（轉盤還沒建好、選曲面板
+        // 收起來、譜面檢視器開著、樂譜書開著……），而預覽在那些情況下照樣在放 ——
+        // 尤其是開著檢視器翻譜的時候，那正是最容易放到繞回去的時機。擋在哪一條
+        // 後面，就等於在那個情況下兩軌又各自飄走。
+        AdvancePreviewLoop();
+
         if (!carouselInitialized) return;
         // The song cards themselves are UI, so rejecting pointer-over-UI made wheel
         // navigation fail precisely when the cursor was over a card. Only gate on
@@ -2138,6 +2459,12 @@ public class SongSelectionManager : MonoBehaviour
         // 它的滾輪走 UI 事件，這裡卻是直接讀滑鼠的 —— 不擋的話滾一格會同時捲譜面
         // 和換歌，關掉檢視器才發現選到別首去了。拖曳同理。
         if (ChartOverviewViewer.Instance != null && ChartOverviewViewer.Instance.IsOpen) return;
+
+        // 樂譜書同理。它是全畫面的覆蓋層，但開書的時候沒有關掉 selectionPanel，
+        // 而滾輪是直接讀滑鼠的 —— 在書上滾一格，底下的轉盤會跟著換歌，關掉書才
+        // 發現選到別首去了。
+        if (SongScoreBookOverlay.IsOpen) return;
+        if (SyllabusBookOverlay.IsOpen) return;
 
         float deltaTime = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
         ReadPointer(out bool pointerPressed, out Vector2 pointerPosition);
@@ -2210,8 +2537,27 @@ public class SongSelectionManager : MonoBehaviour
         inlineDifficultyListRoot.gameObject.SetActive(false);
     }
 
+    /// <summary>轉盤的指標：先問手指，沒有手指才問滑鼠。</summary>
+    /// <remarks>
+    /// **這個畫面原本只認得滑鼠。** 整個專案一行 `Touchscreen` 都沒有，而這裡讀到
+    /// 的指標同時餵給拖曳、滾輪和分類條 —— 觸控螢幕上能動，純粹是因為 Windows 會
+    /// 把沒有處理 WM_POINTER 的視窗的觸控升級成滑鼠訊息。那是別人幫忙，不是支援：
+    /// 一旦平台不這麼做（或 Unity 自己接管了觸控），整張轉盤就拖不動了。
+    ///
+    /// 有手指的時候就**完全不看滑鼠**，不能兩邊相加 —— 升級成滑鼠訊息的平台上，
+    /// 同一根手指會被算兩次，拖曳距離變兩倍。
+    /// </remarks>
     private static void ReadPointer(out bool pressed, out Vector2 screenPosition)
     {
+    #if ENABLE_INPUT_SYSTEM
+        Touchscreen touch = Touchscreen.current;
+        if (touch != null && touch.primaryTouch.press.isPressed)
+        {
+            pressed = true;
+            screenPosition = touch.primaryTouch.position.ReadValue();
+            return;
+        }
+    #endif
     #if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
         pressed = Mouse.current != null && Mouse.current.leftButton.isPressed;
         screenPosition = Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
@@ -2267,6 +2613,14 @@ public class SongSelectionManager : MonoBehaviour
 
     private static float ReadWheelDelta()
     {
+    #if ENABLE_INPUT_SYSTEM
+        // 手指在螢幕上的時候沒有滾輪。有些裝置會同時回報一個殘留的滾輪值，那會讓
+        // 轉盤在拖曳的同時又被推一格。
+        if (Touchscreen.current != null && Touchscreen.current.primaryTouch.press.isPressed)
+        {
+            return 0f;
+        }
+    #endif
     #if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
         return Mouse.current != null ? Mouse.current.scroll.ReadValue().y : 0f;
     #elif ENABLE_INPUT_SYSTEM && ENABLE_LEGACY_INPUT_MANAGER
@@ -2405,31 +2759,113 @@ public class SongSelectionManager : MonoBehaviour
     /// up once and cached; a song that does not follow the convention simply
     /// finds nothing and behaves as before.
     /// </remarks>
+    /// <summary>
+    /// 選曲畫面實際要播的那個 clip。被頂替的歌就是頂替的那一個，而且**不會**退回
+    /// 無聲軌 —— 退回去就是播一段靜音，和壞掉沒有區別。
+    /// </summary>
+    private static AudioClip PreviewClipFor(SongOption option)
+    {
+        if (option == null) return null;
+        return string.IsNullOrEmpty(option.previewOverridePath)
+            ? option.audioClip : option.previewOverrideClip;
+    }
+
     private void EnsurePreviewOverrideClip(SongOption option)
     {
-        const string SilentSuffix = "_silent";
         if (option.previewOverrideChecked) return;
         option.previewOverrideChecked = true;
 
         if (!option.noBackgroundMusic) return;
-        string path = option.audioResourcePath;
-        if (string.IsNullOrWhiteSpace(path)) return;
+        if (string.IsNullOrWhiteSpace(option.audioResourcePath)) return;
 
-        // 兩條路。有真錄音的走第一條；完全沒有錄音的曲子（整個資料夾只有一份
-        // 全零的 wav）由 qt_editor/render_song_preview.py 從譜面本身合出一段
-        // <name>_preview.wav，用的就是遊戲合成這首歌時會播的同一批取樣。
-        if (path.EndsWith(SilentSuffix, System.StringComparison.OrdinalIgnoreCase))
+        foreach (string candidate in PreviewOverrideCandidates(option.audioResourcePath))
         {
-            string audible = path.Substring(0, path.Length - SilentSuffix.Length);
-            option.previewOverrideClip = LoadAudioClip(audible, option.displayName + " (Preview)");
+            if (_audioCache.TryGetValue(candidate, out var cached) && cached != null)
+            {
+                option.previewOverridePath = candidate;
+                option.previewOverrideClip = cached;
+                break;
+            }
+
+            // 曲庫的歌不能在這裡載 —— LoadAudioClip 對 external:// 一律回 null
+            // （那條路走 UnityWebRequest，是非同步的）。所以這裡只確定「要播哪個
+            // 檔」，載入留給 LoadFocusedPreviewAfterAnimation。
+            if (ExternalSongLibrary.ToLocalPath(candidate) != null)
+            {
+                option.previewOverridePath = candidate;
+                break;
+            }
+
+            AudioClip clip = LoadAudioClip(candidate, option.displayName + " (Preview)");
+            if (clip != null)
+            {
+                option.previewOverridePath = candidate;
+                option.previewOverrideClip = clip;
+                break;
+            }
         }
 
-        if (option.previewOverrideClip == null)
-            option.previewOverrideClip = LoadAudioClip(path + "_preview", option.displayName + " (Preview)");
-
-        if (option.previewOverrideClip != null)
-            BuildLogger.Log($"SongSelectionManager: '{option.displayName}' is keysound-only; previewing '{option.previewOverrideClip.name}'.");
+        if (!string.IsNullOrEmpty(option.previewOverridePath))
+            BuildLogger.Log($"SongSelectionManager: '{option.displayName}' is keysound-only; previewing '{option.previewOverridePath}'.");
     }
+
+    /// <summary>可以頂替無聲軌的檔案，依優先順序；不存在的不會出現在裡面。</summary>
+    /// <remarks>
+    /// **副檔名在路徑中間。** 曲庫的歌，audioResourcePath 被
+    /// <see cref="ExternalSongLibrary"/> 改寫成 external://&lt;絕對路徑&gt;，而且
+    /// **帶副檔名**（見 ExternalSongLibrary.ResolveAsset）。在後面直接接
+    /// _preview 會得到「Flower Dance.wav_preview」，而 _silent 結尾的判斷也永遠
+    /// 是 false ——「X.wav」不以「_silent」結尾。這就是這個機制寫好之後在曲庫的歌
+    /// 上從來沒生效過的原因：兩條路都是靜靜地落空，沒有任何訊息。
+    ///
+    /// 所以外部檔案要**脫掉副檔名、找到真檔案、再把副檔名接回來**，而且用磁碟上
+    /// 實際存在的那一個，不是猜的。Resources 的路徑不帶副檔名，照原本的接法。
+    /// </remarks>
+    private static IEnumerable<string> PreviewOverrideCandidates(string silentPath)
+    {
+        const string SilentSuffix = "_silent";
+        const string PreviewSuffix = "_preview";
+
+        string local = ExternalSongLibrary.ToLocalPath(silentPath);
+        if (local == null)
+        {
+            if (silentPath.EndsWith(SilentSuffix, StringComparison.OrdinalIgnoreCase))
+                yield return silentPath.Substring(0, silentPath.Length - SilentSuffix.Length);
+            yield return silentPath + PreviewSuffix;
+            yield break;
+        }
+
+        string directory = Path.GetDirectoryName(local);
+        string stem = Path.GetFileNameWithoutExtension(local);
+        if (string.IsNullOrEmpty(directory) || string.IsNullOrEmpty(stem)) yield break;
+
+        // 有真錄音的走第一條：X_silent 旁邊的 X。
+        if (stem.EndsWith(SilentSuffix, StringComparison.OrdinalIgnoreCase))
+        {
+            string audible = FindAudioBeside(directory, stem.Substring(0, stem.Length - SilentSuffix.Length));
+            if (audible != null) yield return ExternalSongLibrary.ExternalPrefix + audible;
+        }
+
+        // 完全沒有錄音的（整個資料夾只有一份全零的 wav）由
+        // qt_editor/render_song_preview.py 從譜面本身合出一段 <name>_preview.wav，
+        // 用的就是遊戲合成這首歌時會播的同一批取樣。
+        string rendered = FindAudioBeside(directory, stem + PreviewSuffix);
+        if (rendered != null) yield return ExternalSongLibrary.ExternalPrefix + rendered;
+    }
+
+    /// <summary>副檔名由磁碟決定。順序和 ExternalSongLibrary.AudioExtensions 一致。</summary>
+    private static string FindAudioBeside(string directory, string stem)
+    {
+        foreach (string extension in PreviewAudioExtensions)
+        {
+            string candidate = Path.Combine(directory, stem + extension);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    private static readonly string[] PreviewAudioExtensions =
+        { ".ogg", ".wav", ".mp3", ".aiff", ".aif" };
 
     private bool ShouldPlayPianoLayer(SongOption option)
     {
@@ -2455,7 +2891,8 @@ public class SongSelectionManager : MonoBehaviour
         }
 
         previewAudioSource.playOnAwake = false;
-        previewAudioSource.loop = true;
+        // 迴圈由 AdvancePreviewLoop 統一管，見 previewLoopDsp。
+        previewAudioSource.loop = false;
 
         if (previewPianoAudioSource == null)
         {
@@ -2464,9 +2901,51 @@ public class SongSelectionManager : MonoBehaviour
         }
 
         previewPianoAudioSource.playOnAwake = false;
-        previewPianoAudioSource.loop = true;
+        previewPianoAudioSource.loop = false;
         previewPianoAudioSource.spatialBlend = previewAudioSource.spatialBlend;
         previewPianoAudioSource.outputAudioMixerGroup = previewAudioSource.outputAudioMixerGroup;
+    }
+
+    /// <summary>
+    /// 時間到了，把兩個音源一起拉回開頭。
+    /// </summary>
+    /// <remarks>
+    /// **為什麼是「停掉重放」而不是對齊時間。** 把鋼琴的 <c>time</c> 設回 0 而讓伴奏
+    /// 繼續 loop，省掉的是迴圈點上那一瞬間的空隙，但換來的是鋼琴單獨跳一下 —— 聽得
+    /// 出來是某一個聲部出了事。兩軌一起重來，接點在整首歌的頭尾之間，而那兩端通常
+    /// 都是靜音。
+    ///
+    /// **代價**：偵測在畫面更新上，所以接點會有半幀到一個音訊緩衝的空隙（約 10～30
+    /// 毫秒）。要完全無縫得用 <c>PlayScheduled</c> 預約，而一個選曲畫面的背景預覽
+    /// 不值得那個複雜度 —— 它現在的問題是差好幾**秒**，不是差幾毫秒。
+    /// </remarks>
+    private void AdvancePreviewLoop()
+    {
+        if (previewLoopDsp <= 0d) return;
+
+        AudioSource main = previewAudioSource;
+        if (main == null || main.clip == null)
+        {
+            previewLoopDsp = 0d;
+            return;
+        }
+        if (AudioSettings.dspTime < previewLoopDsp) return;
+
+        previewLoopDsp = AudioSettings.dspTime + main.clip.length;
+
+        // 音量原封不動。重放是為了對齊，不是重新進場 —— 從 0 淡進來的話，每繞一圈
+        // 就會聽到一次音量塌下去再爬回來。
+        main.Stop();
+        main.time = 0f;
+        main.Play();
+
+        AudioSource piano = previewPianoAudioSource;
+        if (piano != null && piano.clip != null)
+        {
+            piano.Stop();
+            piano.time = 0f;
+            piano.Play();
+        }
     }
 
     private AudioSource EnsurePianoPreviewSource()
@@ -2481,6 +2960,7 @@ public class SongSelectionManager : MonoBehaviour
     private void PlayPreviewForOption(SongOption option, bool restart)
     {
         EnsurePreviewSources();
+        previewFadeToken++;         // 取消還在跑的淡出，不然它等一下會把新的停掉
             BuildLogger.Log($"SongSelectionManager: PlayPreviewForOption called. restart={restart} option={(option != null ? option.displayName : "null")}");
         currentPreviewOption = option;
 
@@ -2506,6 +2986,15 @@ public class SongSelectionManager : MonoBehaviour
         // 全部來自打鍵音，但選歌畫面沒有人在打鍵，照原本的流程會直接靜音 ——
         // 「這首歌沒有預覽」和「這首歌壞了」在玩家那裡是同一件事。改成把鋼琴軌
         // 當主軌播，音量也跟著鋼琴走。
+        // 頂替的檔還在路上的時候不要先播無聲軌：那是「先放一秒鐘的靜音再從頭
+        // 開始」，而且響度校正會先對著一條全零的軌量一次（Player.log 裡的
+        // 「only 0 windows above the silence floor」就是這個）。
+        if (option.previewOverrideClip == null && !string.IsNullOrEmpty(option.previewOverridePath))
+        {
+            StopPreviewAudio();
+            return;
+        }
+
         AudioClip mainClip = option.previewOverrideClip != null ? option.previewOverrideClip : option.audioClip;
         float mainVolume = musicVolume;
         bool substituted = option.previewOverrideClip != null;
@@ -2554,14 +3043,20 @@ public class SongSelectionManager : MonoBehaviour
         pianoVolume = Mathf.Clamp01(pianoVolume * previewPianoGain);
 
         bool needRestartMain = restart || previewAudioSource.clip != mainClip || !previewAudioSource.isPlaying;
-        previewAudioSource.loop = true;
+        previewAudioSource.loop = false;
         if (needRestartMain)
         {
             previewAudioSource.Stop();
             previewAudioSource.clip = mainClip;
             previewAudioSource.time = 0f;
-            previewAudioSource.volume = mainVolume;
+            // 迴圈點只在真的重頭放的時候重算。同一首繼續放的話重算等於把這一圈
+            // 延長 —— 每一幀都呼叫一次的話就永遠繞不回去。
+            previewLoopDsp = AudioSettings.dspTime + mainClip.length;
+            // 從零淡進來。音訊的硬切就是「啪」的一聲：波形在非零的地方被接上，那
+            // 個不連續點本身是一個寬頻脈衝。
+            previewAudioSource.volume = 0f;
             previewAudioSource.Play();
+            fadeInPending = true;
             Debug.Log($"[SongSelectionManager] Preview playback started: clip='{mainClip.name}' state={mainClip.loadState} volume={previewAudioSource.volume:0.###} mute={previewAudioSource.mute} active={previewAudioSource.gameObject.activeInHierarchy} substituted={substituted}");
         }
         else
@@ -2594,35 +3089,143 @@ public class SongSelectionManager : MonoBehaviour
                 previewPianoAudioSource.Stop();
                 previewPianoAudioSource.clip = null;
             }
+            if (fadeInPending)
+            {
+                fadeInPending = false;
+                FadeInPreviewAudio(mainVolume, 0f);
+            }
             return;
         }
 
         var pianoSource = EnsurePianoPreviewSource();
         if (pianoSource == null)
         {
+            if (fadeInPending)
+            {
+                fadeInPending = false;
+                FadeInPreviewAudio(mainVolume, 0f);
+            }
             return;
         }
 
-        bool needRestartPiano = needRestartMain || pianoSource.clip != option.pianoAudioClip || !pianoSource.isPlaying;
-        pianoSource.loop = true;
+        // **鋼琴軌不能單獨從 0 起跑。** 它和伴奏是同一次錄音的兩個聲部，只在 0 這一
+        // 點對齊。伴奏已經放到一半時把鋼琴從頭放，整軌就錯開了多少秒 —— 這在兩個
+        // 地方會發生：鋼琴的檔案比伴奏短（實測 Testify 短 33.5 秒），它自己先播完，
+        // 之後 !isPlaying 就讓這裡重啟它；以及鋼琴是延後載入的，載好的那一刻伴奏
+        // 早就在跑了。
+        //
+        // 所以切進去的位置跟著伴奏走，不是跟著 0 走。
+        bool pianoClipChanged = pianoSource.clip != option.pianoAudioClip;
+        bool needRestartPiano = needRestartMain || pianoClipChanged || !pianoSource.isPlaying;
+        pianoSource.loop = false;
         if (needRestartPiano)
         {
+            float pianoStart = needRestartMain ? 0f : Mathf.Max(0f, previewAudioSource.time);
+            float pianoLength = pianoSource.clip != null ? pianoSource.clip.length
+                              : (option.pianoAudioClip != null ? option.pianoAudioClip.length : 0f);
+            // 伴奏已經走過鋼琴軌的結尾了：這一圈的鋼琴本來就放完了，什麼都不放
+            // 才是對的。下一次繞回開頭時 AdvancePreviewLoop 會把兩邊一起帶回去。
+            bool pianoExhausted = !needRestartMain && option.pianoAudioClip != null &&
+                                  pianoStart >= option.pianoAudioClip.length - 0.05f;
             pianoSource.Stop();
             pianoSource.clip = option.pianoAudioClip;
-            pianoSource.time = 0f;
-            pianoSource.volume = pianoVolume;
-            pianoSource.Play();
-                BuildLogger.Log($"SongSelectionManager: Started piano preview for '{option.displayName}' clip={pianoSource.clip?.name} volume={pianoSource.volume}");
+            if (pianoExhausted)
+            {
+                pianoSource.time = 0f;
+            }
+            else
+            {
+                pianoSource.time = Mathf.Clamp(pianoStart, 0f, Mathf.Max(0f, pianoLength - 0.01f));
+                // 主軌是從 0 淡進來的，鋼琴軌也要 —— 用全音量起跑的話，淡入的協程在
+                // 下一幀才會抓到它，中間那一幀會先爆一聲全音量的鋼琴。
+                pianoSource.volume = 0f;
+                pianoSource.Play();
+                // 淡入的旗標在這裡也要立起來。它本來只有**主軌**重啟時才會是 true，
+                // 而拉音量的只有底下那一條淡入 —— 鋼琴軌中途才加入的時候，它就這樣
+                // 用 0 的音量一路放到底。原本這條路徑只會通往一個對不準的鋼琴軌，
+                // 聽不見反而遮住了問題；現在它對得準了，就得讓人聽見。
+                fadeInPending = true;
+                BuildLogger.Log($"SongSelectionManager: Started piano preview for '{option.displayName}' clip={pianoSource.clip?.name} at {pianoSource.time:0.000}s");
+            }
         }
-        else
+        else if (!fadeInPending)
         {
             pianoSource.volume = pianoVolume;
         }
+
+        // 兩軌都就位了才開始淡：淡入的起點是「現在的音量」，早一步叫的話它會把
+        // 鋼琴軌的起點記成上一首留下來的值。
+        if (fadeInPending)
+        {
+            fadeInPending = false;
+            FadeInPreviewAudio(mainVolume, pianoVolume);
+        }
+    }
+
+    private bool fadeInPending;
+    private int previewFadeToken;
+    private Coroutine previewFadeRoutine;
+    private Coroutine selectionRevealRoutine;
+
+    /// <summary>試聽淡進來。兩軌共用同一條斜坡，比例維持不變。</summary>
+    private void FadeInPreviewAudio(float mainTarget, float pianoTarget)
+    {
+        int token = ++previewFadeToken;
+        if (previewFadeRoutine != null) StopCoroutine(previewFadeRoutine);
+        previewFadeRoutine = StartCoroutine(FadePreviewRoutine(token, mainTarget, pianoTarget, 0.18f, false));
+    }
+
+    /// <summary>淡出再停。</summary>
+    /// <remarks>
+    /// **不能提早停。** StopPreviewAudio 會順手 ReleasePreviewClipData 把取樣資料
+    /// 卸掉，在淡完之前放掉的話，淡到一半整段會直接靜音 —— 那比硬切還糟。
+    /// </remarks>
+    private void FadeOutPreviewAudio()
+    {
+        if (previewAudioSource == null || !previewAudioSource.isPlaying)
+        {
+            StopPreviewAudio();
+            return;
+        }
+        int token = ++previewFadeToken;
+        if (previewFadeRoutine != null) StopCoroutine(previewFadeRoutine);
+        previewFadeRoutine = StartCoroutine(FadePreviewRoutine(token, 0f, 0f, 0.12f, true));
+    }
+
+    private IEnumerator FadePreviewRoutine(int token, float mainTarget, float pianoTarget,
+        float span, bool stopAtEnd)
+    {
+        float mainFrom = previewAudioSource != null ? previewAudioSource.volume : 0f;
+        float pianoFrom = previewPianoAudioSource != null ? previewPianoAudioSource.volume : 0f;
+        float elapsed = 0f;
+        while (elapsed < span)
+        {
+            if (token != previewFadeToken)
+            {
+                previewFadeRoutine = null;
+                yield break;
+            }
+            elapsed += Time.unscaledDeltaTime;
+            // 音量走線性：耳朵聽起來比緩出自然，緩出的尾巴會拖成一條細殘響。
+            float k = Mathf.Clamp01(elapsed / span);
+            if (previewAudioSource != null)
+                previewAudioSource.volume = Mathf.Lerp(mainFrom, mainTarget, k);
+            if (previewPianoAudioSource != null && previewPianoAudioSource.isPlaying)
+                previewPianoAudioSource.volume = Mathf.Lerp(pianoFrom, pianoTarget, k);
+            yield return null;
+        }
+        previewFadeRoutine = null;
+        if (token != previewFadeToken) yield break;
+        if (previewAudioSource != null) previewAudioSource.volume = mainTarget;
+        if (previewPianoAudioSource != null && previewPianoAudioSource.isPlaying)
+            previewPianoAudioSource.volume = pianoTarget;
+        if (stopAtEnd) StopPreviewAudio();
     }
 
     private void StopPreviewAudio(AudioClip preserveMain = null, AudioClip preservePiano = null)
     {
         currentPreviewOption = null;
+        previewLoopDsp = 0d;
         AudioClip mainClip = previewAudioSource != null ? previewAudioSource.clip : null;
         AudioClip pianoClip = previewPianoAudioSource != null ? previewPianoAudioSource.clip : null;
         if (previewAudioSource != null)
@@ -2702,6 +3305,11 @@ public class SongSelectionManager : MonoBehaviour
                 ExternalSongLibrary.ToLocalPath(option.pianoAudioResourcePath) != null)
                 option.pianoAudioClip = null;
 
+            // 路徑留著（那是「要播哪個檔」，不會變），只忘掉手上這一份。
+            if (option.previewOverrideClip == clip &&
+                ExternalSongLibrary.ToLocalPath(option.previewOverridePath) != null)
+                option.previewOverrideClip = null;
+
             if (option.difficultyVariants == null) continue;
             for (int variantIndex = 0; variantIndex < option.difficultyVariants.Count; variantIndex++)
             {
@@ -2715,6 +3323,10 @@ public class SongSelectionManager : MonoBehaviour
                 if (variant.pianoAudioClip == clip &&
                     ExternalSongLibrary.ToLocalPath(variant.pianoAudioResourcePath) != null)
                     variant.pianoAudioClip = null;
+
+                if (variant.previewOverrideClip == clip &&
+                    ExternalSongLibrary.ToLocalPath(variant.previewOverridePath) != null)
+                    variant.previewOverrideClip = null;
             }
         }
     }
@@ -2741,7 +3353,9 @@ public class SongSelectionManager : MonoBehaviour
 
         int clampedIndex = Mathf.Clamp(currentIndex, 0, songOptions.Count - 1);
         SongOption option = songOptions[clampedIndex];
-        if (restart || option?.audioClip == null || option.audioClip.loadState != AudioDataLoadState.Loaded)
+        EnsureOptionClips(option);
+        AudioClip ready = PreviewClipFor(option);
+        if (restart || ready == null || ready.loadState != AudioDataLoadState.Loaded)
         {
             BeginCarouselAudioLoadAfterAnimation();
             return;
@@ -2764,10 +3378,14 @@ public class SongSelectionManager : MonoBehaviour
             try
             {
                 byte[] bytes = File.ReadAllBytes(externalPath);
-                var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-                if (texture.LoadImage(bytes))
+                // 曲繪在轉盤上會被連續縮放（側卡比中央卡小），沒有 mipmap 的話
+                // 每一幀都在不同的子像素上重新取樣，細節會沿著邊緣爬。
+                var texture = new Texture2D(2, 2, TextureFormat.RGBA32, true);
+                if (texture.LoadImage(bytes, true))
                 {
                     texture.name = Path.GetFileNameWithoutExtension(externalPath);
+                    texture.filterMode = FilterMode.Trilinear;
+                    texture.anisoLevel = 4;
                     var externalSprite = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height),
                         new Vector2(0.5f, 0.5f), 100f);
                     _spriteCache[resourcePath] = externalSprite;
@@ -3074,7 +3692,7 @@ public class SongSelectionManager : MonoBehaviour
         carouselMoving = true;
         carouselTransitioning = true;
         CancelCarouselAudioLoad();
-        StopPreviewAudio();
+        FadeOutPreviewAudio();
         HideChartAnalysis();
         // The bookmark list is rebuilt from scratch per song, far too expensive
         // to follow a moving card.  Hide it until the scroll settles.
@@ -3088,7 +3706,16 @@ public class SongSelectionManager : MonoBehaviour
         if (songOptions.Count == 0) return;
 
         songScroller.Tick(deltaTime, out bool baseChanged, out bool settled);
-        if (baseChanged) OnCarouselBaseIndexChanged();
+        if (baseChanged)
+        {
+            // 聲音只接在**真的滾過一張**的這一條路上。
+            //
+            // OnCarouselBaseIndexChanged 同時也是重建用的路（EnsureCarouselContents
+            // 那一條），而重建會在啟動、換語言、點一首歌、切分類的時候各跑一次 ——
+            // 接在那裡的話，玩家開遊戲的第一個動作還沒做就先聽到一聲「你捲動了」。
+            UiSfx.Move();
+            OnCarouselBaseIndexChanged();
+        }
         if (settled) CommitCarouselFocus();
     }
 
@@ -3231,7 +3858,7 @@ public class SongSelectionManager : MonoBehaviour
             graphic.raycastTarget = false;
         }
 
-        return new SongPreviewSlot
+        var slot = new SongPreviewSlot
         {
             root = root,
             coverImage = FindByPath<Image>(root, coverPath),
@@ -3239,6 +3866,10 @@ public class SongSelectionManager : MonoBehaviour
             difficultyLabel = FindByPath<TextMeshProUGUI>(root, difficultyPath),
             authorLabel = FindByPath<TextMeshProUGUI>(root, authorPath),
         };
+        // 曲繪的金邊是執行期綁的（見 CoverEdgeFit），而 Instantiate 只複製序列化
+        // 欄位 —— 複製過去的那一份參照全是 null，最外面兩張卡會永遠沒有金邊。
+        ClassicalBookUITheme.EnsureCoverEdge(slot.coverImage);
+        return slot;
     }
 
     private static string GetRelativePath(Transform root, Transform target)
@@ -3310,6 +3941,13 @@ public class SongSelectionManager : MonoBehaviour
                 new Vector2(carouselSlotSpacing * distance, Mathf.Lerp(centerY, sideY, eased));
             card.slot.root.localScale = Vector3.one * Mathf.Lerp(centerScale, sideScale, eased);
             if (card.group != null) card.group.alpha = alpha;
+            // 只有中央和左右鄰卡接得到手指。
+            //
+            // role ±2 的幽靈卡在 16:9 靜止時在螢幕外，但捲動途中會進到畫面裡，而
+            // 且它的難度寶石是**後來**才由 UpdatePreviewSlot 長出來的 —— 複製卡片
+            // 時那一輪關閉 raycast 的掃描根本還沒看到它們。不擋的話，捲動中段點下
+            // 去會點到一顆看不見的寶石。
+            if (card.group != null) card.group.blocksRaycasts = absDistance < 1.5f;
         }
     }
 
@@ -3340,7 +3978,15 @@ public class SongSelectionManager : MonoBehaviour
     {
         // Let the final book pose reach the screen before any Resources/audio
         // work begins.  This guarantees that loading cannot interrupt movement.
-        yield return null;
+        //
+        // 而且要等手真的停下來：瀏覽的時候使用者還沒決定要聽哪一首，掃過十首不該
+        // 換來十次讀檔和解碼。版本號在這段等待之後要重驗一次。
+        yield return new WaitForSecondsRealtime(0.18f);
+        if (requestVersion != carouselAudioLoadVersion)
+        {
+            carouselAudioLoadRoutine = null;
+            yield break;
+        }
 
         if (requestVersion != carouselAudioLoadVersion || carouselTransitioning ||
             requestedIndex != currentIndex || !IsSelectionPanelActive())
@@ -3352,13 +3998,18 @@ public class SongSelectionManager : MonoBehaviour
         SongOption option = songOptions[GetWrappedIndex(requestedIndex)];
         EnsureOptionClips(option);
 
-        AudioClip mainClip = option != null ? option.audioClip : null;
+        // 被頂替的歌載的是頂替的那個檔。無聲軌載進來沒有用，而它正好是這些歌裡
+        // 最大的那個檔（一首四分鐘的歌約 4MB 的零）。
+        bool overriding = option != null && !string.IsNullOrEmpty(option.previewOverridePath);
+        string previewPath = overriding ? option.previewOverridePath : option?.audioResourcePath;
+        AudioClip mainClip = PreviewClipFor(option);
         if (option != null && mainClip == null &&
-            ExternalSongLibrary.ToLocalPath(option.audioResourcePath) != null)
+            ExternalSongLibrary.ToLocalPath(previewPath) != null)
         {
-            yield return PreloadClipAsync(option.audioResourcePath, clip =>
+            yield return PreloadClipAsync(previewPath, clip =>
             {
-                if (option != null) option.audioClip = clip;
+                if (option == null) return;
+                if (overriding) option.previewOverrideClip = clip; else option.audioClip = clip;
                 mainClip = clip;
             });
 
@@ -3379,7 +4030,7 @@ public class SongSelectionManager : MonoBehaviour
             if (!loadStarted && mainClip.loadState != AudioDataLoadState.Loading &&
                 mainClip.loadState != AudioDataLoadState.Loaded)
             {
-                Debug.LogError($"[SongSelectionManager] Preview audio load could not start: path='{option.audioResourcePath}' clip='{mainClip.name}' state={mainClip.loadState}");
+                Debug.LogError($"[SongSelectionManager] Preview audio load could not start: path='{previewPath}' clip='{mainClip.name}' state={mainClip.loadState}");
             }
             while (mainClip.loadState == AudioDataLoadState.Loading)
             {
@@ -3392,11 +4043,11 @@ public class SongSelectionManager : MonoBehaviour
             }
             if (mainClip.loadState != AudioDataLoadState.Loaded)
             {
-                Debug.LogError($"[SongSelectionManager] Preview audio failed to load: path='{option.audioResourcePath}' clip='{mainClip.name}' state={mainClip.loadState}");
+                Debug.LogError($"[SongSelectionManager] Preview audio failed to load: path='{previewPath}' clip='{mainClip.name}' state={mainClip.loadState}");
             }
             else
             {
-                Debug.Log($"[SongSelectionManager] Preview audio loaded: path='{option.audioResourcePath}' clip='{mainClip.name}' length={mainClip.length:0.###}s");
+                Debug.Log($"[SongSelectionManager] Preview audio loaded: path='{previewPath}' clip='{mainClip.name}' length={mainClip.length:0.###}s");
             }
         }
 
@@ -3578,6 +4229,15 @@ public class SongSelectionManager : MonoBehaviour
         // 一張的話，左右兩張就永遠是空的。
         SongDifficultyStrip strip = SongDifficultyStrip.Attach(slot.root);
         if (strip != null) strip.Show(option);
+        // 上緣那條緞帶（等級）走同一個入口，理由一樣：卡片交接時三張必須長得一樣，
+        // 只掛中央那張的話，每次捲動都會看到它憑空出現又消失。
+        SongLevelRibbon ribbon = SongLevelRibbon.Attach(slot.root);
+        if (ribbon != null) ribbon.Show(option);
+        // 右上角那枚全連印記（這一階清過沒有）走同一個入口，理由和書籤一樣：
+        // 卡片交接時三張要長得一樣。它跟著難度記憶那一階，所以和左上角書籤寫的
+        // 等級永遠講同一張譜。
+        FullComboSeal seal = FullComboSeal.Attach(slot.root, FullComboSeal.Spot.SongCard);
+        if (seal != null) seal.Show(option);
 
         if (!hasOption)
         {
@@ -3895,7 +4555,7 @@ public class SongSelectionManager : MonoBehaviour
         if (parentCanvas == null && currentSongLabel != null) parentCanvas = currentSongLabel.canvas;
         if (parentCanvas == null)
         {
-            var canvases = FindObjectsByType<Canvas>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            var canvases = FindObjectsByType<Canvas>(FindObjectsInactive.Exclude);
             for (int i = 0; i < canvases.Length; i++)
             {
                 if (canvases[i] != null && canvases[i].isRootCanvas)
@@ -4051,6 +4711,20 @@ public class SongSelectionManager : MonoBehaviour
                 opt.pianoAudioClip = clip;
             }
         });
+
+        // 被頂替的歌，預先暖的要是頂替的那個檔；只暖無聲軌的話，每次轉到它都還
+        // 得現抓一次試聽。
+        EnsurePreviewOverrideClip(opt);
+        if (!string.IsNullOrEmpty(opt.previewOverridePath) && opt.previewOverrideClip == null)
+        {
+            PreloadClip(opt.previewOverridePath, clip =>
+            {
+                if (opt != null && clip != null && opt.previewOverrideClip == null)
+                {
+                    opt.previewOverrideClip = clip;
+                }
+            });
+        }
     }
 
     private void PreloadClip(string resourcePath, Action<AudioClip> onLoaded)
@@ -4216,6 +4890,27 @@ public class SongSelectionManager : MonoBehaviour
     public string SelectedSongAuthor => GetSelectedSong()?.author ?? string.Empty;
     public string SelectedSongCategory => GetSelectedSong()?.category ?? string.Empty;
 
+    /// <summary>
+    /// 回到選曲時，讓畫面落在使用者當下的模式上。
+    /// </summary>
+    /// <remarks>
+    /// 兩個模式各自是一個空間（演奏會＝這張轉盤、練習＝練習室），所以「不是演奏會
+    /// 但也不在練習室」這個狀態不該存在 —— 那正是以前那個「演奏會關掉之後的一般
+    /// 模式」，它既沒有演奏會的正式感，也沒有練習室的工具。
+    /// </remarks>
+    private void EnterCurrentMode()
+    {
+        SettingsManager settings = SettingsManager.Instance;
+        bool recital = settings == null || settings.RecitalMode;
+        if (recital)
+        {
+            if (PracticeRoomScreen.Instance != null) PracticeRoomScreen.Instance.Close();
+            return;
+        }
+        // 自動落回上次的模式不是使用者的動作，不出聲。
+        if (PracticeRoomScreen.Instance == null) PracticeRoomScreen.Open(false);
+    }
+
     public void ShowSelection()
     {
         GameplayEntryPresentation.EndGameplay();
@@ -4230,6 +4925,9 @@ public class SongSelectionManager : MonoBehaviour
         if (selectionPanel != null)
         {
             selectionPanel.SetActive(true);
+            RevealSelection();
+            // 從遊戲或結算回來，紀錄可能變了。掃一次，不進 Update。
+            if (rail != null) rail.RefreshRecord();
         }
 
         if (gameplayPanel != null)
@@ -4242,6 +4940,9 @@ public class SongSelectionManager : MonoBehaviour
             GameManager.Instance.SetGameplayRootActive(false);
         }
 
+        // 落回使用者當下的模式（演奏會＝這張轉盤，練習＝練習室）。
+        EnterCurrentMode();
+
         // Stop any background video preview while the player is choosing/difficulty is undecided
         try
         {
@@ -4253,11 +4954,58 @@ public class SongSelectionManager : MonoBehaviour
         UpdateCarouselVisuals();
     }
 
+    /// <summary>回到選曲畫面：淡進來，不要用跳的。</summary>
+    /// <remarks>
+    /// 從結算或遊戲中回來時，這張轉盤是整片瞬間出現的。淡入的協程掛在管理器上、
+    /// 不是掛在面板上 —— 面板隨時可能被練習室關掉，掛在它身上的協程會被殺掉，然
+    /// 後 alpha 就永遠停在半路。
+    /// </remarks>
+    private void RevealSelection()
+    {
+        if (selectionPanel == null) return;
+        var group = selectionPanel.GetComponent<CanvasGroup>();
+        if (group == null) group = selectionPanel.AddComponent<CanvasGroup>();
+        if (selectionRevealRoutine != null) StopCoroutine(selectionRevealRoutine);
+        selectionRevealRoutine = StartCoroutine(RevealSelectionRoutine(group));
+    }
+
+    private IEnumerator RevealSelectionRoutine(CanvasGroup group)
+    {
+        group.alpha = 0f;
+        // 看不見的畫面不要吃點擊 —— 不然從結算回來的那半秒，點擊會落在還沒淡出
+        // 來的轉盤上。
+        group.blocksRaycasts = false;
+        float elapsed = 0f;
+        const float span = 0.26f;
+        while (elapsed < span)
+        {
+            elapsed += Time.unscaledDeltaTime;
+            group.alpha = 1f - Mathf.Pow(1f - Mathf.Clamp01(elapsed / span), 3f);
+            yield return null;
+        }
+        group.alpha = 1f;
+        group.blocksRaycasts = true;
+        selectionRevealRoutine = null;
+    }
+
     public void HideSelection(AudioClip preserveMain = null, AudioClip preservePiano = null)
     {
         pointerOverCategoryCarousel = false;
         if (selectionPanel != null)
         {
+            // 淡入跑到一半就被藏起來的話，alpha 會停在半路；下次有人直接
+            // SetActive(true)（例如練習室關掉時）就會看到半透明的轉盤。
+            if (selectionRevealRoutine != null)
+            {
+                StopCoroutine(selectionRevealRoutine);
+                selectionRevealRoutine = null;
+            }
+            var group = selectionPanel.GetComponent<CanvasGroup>();
+            if (group != null)
+            {
+                group.alpha = 1f;
+                group.blocksRaycasts = true;
+            }
             selectionPanel.SetActive(false);
         }
 
@@ -4344,9 +5092,21 @@ public class SongSelectionManager : MonoBehaviour
     {
         if (selectionPanel != null)
         {
+            // 淡入跑到一半被藏起來的話，alpha 會停在半路。
+            if (selectionRevealRoutine != null)
+            {
+                StopCoroutine(selectionRevealRoutine);
+                selectionRevealRoutine = null;
+            }
+            var group = selectionPanel.GetComponent<CanvasGroup>();
+            if (group != null)
+            {
+                group.alpha = 1f;
+                group.blocksRaycasts = true;
+            }
             selectionPanel.SetActive(false);
         }
-        StopPreviewAudio();
+        FadeOutPreviewAudio();
     }
 
     /// <summary>
@@ -4357,9 +5117,19 @@ public class SongSelectionManager : MonoBehaviour
         if (selectionPanel != null)
         {
             selectionPanel.SetActive(true);
+            // 練習室關掉時會先叫這裡、再自己淡出 200ms，兩層疊著交接。
+            RevealSelection();
             UpdateCarouselVisuals();
         }
     }
+
+    /// <summary>整個曲庫（每一首的群組代表，未經分類篩選）。</summary>
+    /// <remarks>
+    /// 練習室要自己列一份清單，而它列的是**全部**，不是轉盤當下的分類篩選結果 ——
+    /// 在練習室裡「換分類才找得到那首歌」沒有道理。只讀不寫：這份名單的組成規則
+    /// 仍然只有一個地方決定。
+    /// </remarks>
+    public IReadOnlyList<SongOption> AllSongs => allSongOptions;
 
     public SongOption GetSelectedSong()
     {
@@ -4377,10 +5147,84 @@ public class SongSelectionManager : MonoBehaviour
     /// </summary>
     public int PreviewSongCount => songOptions != null ? songOptions.Count : 0;
 
-    public int CurrentSongIndexForPreview =>
-        songOptions != null && songOptions.Count > 0
-            ? Mathf.Clamp(currentIndex, 0, songOptions.Count - 1)
-            : 0;
+    /// <summary>
+    /// 設定預覽該顯示哪一首：**畫面上正在看的那一首**。
+    /// </summary>
+    /// <remarks>
+    /// 不能只看 `currentIndex`：套用分類／難度篩選時它會被歸零
+    /// （見 ApplyGenreFilter / ApplyLevelFilter 後面那行），於是預覽就跳回第一首。
+    /// 轉盤真正停在哪一張是 songScroller 在管的，有它就以它為準。
+    /// </remarks>
+    public int CurrentSongIndexForPreview
+    {
+        get
+        {
+            if (songOptions == null || songOptions.Count == 0) return 0;
+            int index = songScroller != null && songScroller.Count == songOptions.Count
+                ? songScroller.BaseIndex
+                : currentIndex;
+            return Mathf.Clamp(index, 0, songOptions.Count - 1);
+        }
+    }
+
+    /// <summary>
+    /// 現在**實際載入在遊戲裡**的那一首在清單中的位置；找不到回 -1。
+    /// </summary>
+    /// <remarks>
+    /// 設定是從遊戲中（含練習模式）叫出來的時候，`currentIndex` 不一定還指著它——
+    /// 換過分類或重建清單之後那個值會被歸零，預覽就會跑去第一首。實際在玩的是
+    /// 哪一份譜，只有 GameManager 知道，所以照 chartFileName 反查。
+    /// </remarks>
+    public int PlayingSongIndexForPreview()
+    {
+        if (songOptions == null || songOptions.Count == 0) return -1;
+        GameManager game = GameManager.Instance;
+        // chartFileName 有一個寫死的預設值，沒有真的載入譜面時它仍然是滿的，
+        // 照它去找會match 到一首根本沒在玩的歌。CurrentChart 才是「真的載入了」。
+        if (game == null || game.CurrentChart == null) return -1;
+        string playing = game.chartFileName;
+        if (string.IsNullOrEmpty(playing)) return -1;
+        for (int i = 0; i < songOptions.Count; i++)
+        {
+            SongOption group = songOptions[i];
+            if (group == null) continue;
+            if (MatchesChart(group, playing)) return i;
+            var variants = group.difficultyVariants;
+            if (variants == null) continue;
+            for (int v = 0; v < variants.Count; v++)
+            {
+                if (!MatchesChart(variants[v], playing)) continue;
+                // 難度也要對上：把它設成這一組選中的難度，預覽才會播同一個難度。
+                group.selectedVariant = variants[v];
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static bool MatchesChart(SongOption option, string chartFileName)
+    {
+        return option != null && !string.IsNullOrEmpty(option.chartFileName)
+               && string.Equals(option.chartFileName, chartFileName,
+                                System.StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>某一首（或它的某個難度）在預覽清單裡的位置；找不到回 -1。</summary>
+    public int IndexOfPreviewOption(SongOption option)
+    {
+        if (option == null || songOptions == null) return -1;
+        for (int i = 0; i < songOptions.Count; i++)
+        {
+            SongOption group = songOptions[i];
+            if (group == null) continue;
+            if (ReferenceEquals(group, option)) return i;
+            var variants = group.difficultyVariants;
+            if (variants == null) continue;
+            for (int v = 0; v < variants.Count; v++)
+                if (ReferenceEquals(variants[v], option)) return i;
+        }
+        return -1;
+    }
 
     public SongOption GetSongForSettingsPreview(int index)
     {
@@ -4400,6 +5244,56 @@ public class SongSelectionManager : MonoBehaviour
     /// Notes, audio, camera compensation, materials, particles and MESH effects
     /// are therefore the same runtime objects as a normal play session.
     /// </summary>
+    /// <summary>
+    /// 讓轉盤的選擇跟著別的畫面（練習室）走。
+    /// </summary>
+    /// <remarks>
+    /// 開始遊戲時有幾樣東西不是從傳進去的 option 拿的，而是回頭問
+    /// <see cref="GetSelectedSong"/> —— 音訊的分段管理、速度事件、混音器設定，還有
+    /// 背景和「這首要不要用合成鋼琴」。練習室自己有一份清單，如果不把轉盤同步過
+    /// 來，那幾項就會套到轉盤當下停的那一首（通常是第一首）身上。
+    ///
+    /// 轉盤可能正套著分類篩選，所以找不到的時候要先把篩選切成「全部」再找一次。
+    /// </remarks>
+    public void SyncSelectionTo(SongOption group, SongOption variant)
+    {
+        if (group == null) return;
+        if (variant != null) group.selectedVariant = variant;
+
+        int index = songOptions.IndexOf(group);
+        if (index < 0)
+        {
+            // 練習室列的是整個曲庫，轉盤這邊可能被篩掉了。切回「全部」再找。
+            for (int i = 0; i < songCategories.Count; i++)
+            {
+                if (!string.Equals(songCategories[i], ExternalSongLibrary.AllCategory)) continue;
+                currentCategoryIndex = i;
+                ApplyCurrentCategoryFilter();
+                break;
+            }
+            index = songOptions.IndexOf(group);
+        }
+        if (index < 0) return;
+
+        currentIndex = index;
+        UpdateCarouselVisuals(false);
+    }
+
+    /// <summary>
+    /// 從別的畫面（練習室）開始一首歌，走的是和選難度的書完全一樣的流程。
+    /// </summary>
+    /// <remarks>
+    /// 不要自己複製那段開場：它除了呼叫 GameManager.StartSong 之外，還要處理
+    /// external 音檔要重載、試聽要停、選曲畫面要收、遊戲根物件要開。漏掉任何一項
+    /// 都會變成很難查的「有時候沒有聲音」。
+    /// </remarks>
+    public void StartSongOption(SongOption option)
+    {
+        if (option == null) return;
+        SongDifficultyStrip.RememberChoice(option);
+        StartChosenSong(option);
+    }
+
     public void StartSettingsGameplayPreview(SongOption option)
     {
         if (option == null || GameManager.Instance == null) return;
@@ -4410,6 +5304,17 @@ public class SongSelectionManager : MonoBehaviour
         }
         settingsGameplayPreviewOption = option;
         settingsGameplayPreviewRunning = true;
+
+        // 先把正在播的那一場停掉。預覽是直接 StartSong 開一場新的，之前那一場
+        // （練習模式也算）的音樂不會自己停，兩首會疊在一起。
+        // 練習室的試聽是它自己的 AudioSource、不歸 Conductor 管，要另外停。
+        try { PracticeRoomScreen.StopPreviewAudio(); } catch { }
+        try
+        {
+            GameManager game = GameManager.Instance;
+            if (game != null && game.Conductor != null) game.Conductor.Stop();
+        }
+        catch { }
 
         AudioClip mainClip = option.audioClip;
         if (mainClip == null && !string.IsNullOrEmpty(option.audioResourcePath))

@@ -15,6 +15,9 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
 {
     private static SongScoreBookOverlay instance;
 
+    /// <summary>書開著的時候，底下的轉盤不該收到滾輪和拖曳。</summary>
+    public static bool IsOpen => instance != null;
+
     private SongSelectionManager.SongOption group;
     private Action<SongSelectionManager.SongOption> selected;
     private CanvasGroup canvasGroup;
@@ -23,6 +26,22 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
     private RectTransform rightPage;
     private Button backButton;
     private bool leaving;
+    /// <summary>書翻開的動畫要多久。<see cref="OpenAnimation"/> 用的是同一個數字。</summary>
+    private const float OpenSeconds = 0.32f;
+    /// <summary>過場跑完之後再多留的一小段，見 <see cref="inputReadyAt"/>。</summary>
+    private const float InputGraceSeconds = 0.12f;
+    /// <summary>
+    /// 到這個時刻之前，琴鍵一律不算。
+    /// </summary>
+    /// <remarks>
+    /// 按「決定」把書翻開，而翻開只要 0.32 秒 —— 在那之內按下去的鍵，意思已經從
+    /// 「決定」變成「開始」了，於是**同一個手勢直接把最簡單的那一份開下去**。彈琴
+    /// 的人本來就會連著按（和弦、重按、以為沒反應再按一次），所以這不是偶發。
+    ///
+    /// 擋到動畫跑完再加一小段：0.44 秒比任何連按都長，又短於會讓人覺得「卡住」的
+    /// 長度。滑鼠不受影響，因為滑鼠要先把指標移到紙條上。
+    /// </remarks>
+    private float inputReadyAt;
     /// <summary>每按一次 ± 動幾拍。夠細可以對到練習器的刻度，又不必按二十下。</summary>
     private const float BpmStep = 2f;
 
@@ -46,6 +65,7 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         public Button slower;
         public Button faster;
         public Button reset;
+        public Outline rim;
         public bool practiceAllowed;
         public bool expanded;
         public bool requested;
@@ -88,9 +108,8 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
 
         book = AddRect(transform, "OpenScoreBook", new Vector2(1680f, 900f), Vector2.zero);
         Image leather = book.gameObject.AddComponent<Image>();
-        leather.sprite = ClassicalBookUITheme.GetPaperTextureSprite();
-        leather.type = Image.Type.Tiled;
-        leather.color = new Color(0.105f, 0.038f, 0.025f, 1f);
+        ClassicalBookUITheme.ApplyDarkSurface(leather,
+            new Color(0.105f, 0.038f, 0.025f, 1f), ClassicalBookUITheme.Surface.Leather, 2.5f);
         leather.raycastTarget = false;
         Outline bookRim = book.gameObject.AddComponent<Outline>();
         bookRim.effectColor = ClassicalBookUITheme.Gold;
@@ -134,6 +153,8 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         BuildTitlePage(song);
         BuildContents(song);
         BuildBackButton();
+        FocusDefault();
+        inputReadyAt = Time.unscaledTime + OpenSeconds + InputGraceSeconds;
         StartCoroutine(OpenAnimation());
     }
 
@@ -175,11 +196,15 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         if (wear != null)
         {
             wear.Shape(sheetShape);
+            // 訂口在哪一側。夾在書裡的那一邊摸不到也曬不到，磨損要幾乎收
+            // 乾；四邊一樣深的話，攤開的兩頁會各自描一圈黑框，讀起來是並排
+            // 的兩張卡不是一本書。
+            wear.Gutter = name == "LeftPage" ? 1 : -1;
             wear.Stain = new Color(0.30f, 0.175f, 0.085f, 1f);
             wear.Strength = 0.88f;
             wear.EdgeDepth = 0.075f;
             wear.Mottle = 0.24f;
-            wear.Foxing = 6;
+            wear.Foxing = 12;
         }
         // 版框。這一條比什麼都關鍵：有了它，紙上的東西才是「一頁的內容」。
         // 磨損收一點。斷得太碎讀起來是虛線，那是另一種「工整」。
@@ -219,7 +244,7 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         string authorValue = string.IsNullOrWhiteSpace(song.author)
             ? Localize.T("未知作者", "未知作者", "Unknown Artist") : song.author;
         TextMeshProUGUI author = AddText(leftPage, authorValue, 22f,
-            new Color(0.37f, 0.24f, 0.12f, 1f), FontStyles.Italic, TextAlignmentOptions.Center);
+            new Color(0.37f, 0.24f, 0.12f, 1f), FontStyles.Normal, TextAlignmentOptions.Center);
         SetAnchors(author.rectTransform, new Vector2(0.09f, 0.115f), new Vector2(0.91f, 0.17f),
             Vector2.zero, Vector2.zero);
         ClassicalBookUITheme.ApplyContentFont(author);
@@ -280,11 +305,11 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
             plateWear.Strength = 0.66f;
             plateWear.EdgeDepth = 0.10f;
             plateWear.Mottle = 0.22f;
-            plateWear.Foxing = 2;
+            plateWear.Foxing = 4;
         }
         Outline rim = plate.gameObject.AddComponent<Outline>();
-        rim.effectColor = new Color(0.31f, 0.14f, 0.065f, 0.92f);
-        rim.effectDistance = new Vector2(1f, -1f);
+        rim.effectColor = RimIdle;
+        rim.effectDistance = RimIdleOffset;
         Button button = plate.gameObject.AddComponent<Button>();
         plate.raycastTarget = true;
         button.targetGraphic = plate;
@@ -355,7 +380,7 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         analysisText.rectTransform.anchorMax = new Vector2(0.64f, 1f);
         analysisText.rectTransform.offsetMin = new Vector2(14f, 4f);
         analysisText.rectTransform.offsetMax = new Vector2(-4f, -12f);
-        analysisText.enableWordWrapping = true;
+        analysisText.textWrappingMode = TextWrappingModes.Normal;
         analysisText.lineSpacing = 4f;
 
         GameObject graphObject = new GameObject("HandDensityGraph", typeof(RectTransform),
@@ -422,27 +447,29 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         practiceLabel.rectTransform.offsetMax = Vector2.zero;
         practiceLabel.raycastTarget = false;
 
+        // 這一列的按鈕加寬到手指按得到：原本每顆只佔 8% 的列寬（約 50 邏輯單位，
+        // 換算實體像素 37，遠在 44 的門檻底下）。
         Button slower = AddFlatButton(practiceRow, "Slower",
-            new Vector2(0.33f, 0.06f), new Vector2(0.41f, 0.94f));
+            new Vector2(0.30f, 0.04f), new Vector2(0.41f, 0.96f));
         AddStepperCaption(slower, "−", 17f);
         TextMeshProUGUI speedLabel = AddText(practiceRow, "1.00×", 14f,
             new Color(0.25f, 0.15f, 0.075f, 1f), FontStyles.Bold, TextAlignmentOptions.Center);
-        speedLabel.rectTransform.anchorMin = new Vector2(0.42f, 0f);
-        speedLabel.rectTransform.anchorMax = new Vector2(0.575f, 1f);
+        speedLabel.rectTransform.anchorMin = new Vector2(0.415f, 0f);
+        speedLabel.rectTransform.anchorMax = new Vector2(0.55f, 1f);
         speedLabel.rectTransform.offsetMin = Vector2.zero;
         speedLabel.rectTransform.offsetMax = Vector2.zero;
         speedLabel.raycastTarget = false;
         Button faster = AddFlatButton(practiceRow, "Faster",
-            new Vector2(0.585f, 0.06f), new Vector2(0.665f, 0.94f));
+            new Vector2(0.555f, 0.04f), new Vector2(0.665f, 0.96f));
         AddStepperCaption(faster, "+", 17f);
         Button reset = AddFlatButton(practiceRow, "ResetSpeed",
-            new Vector2(0.675f, 0.06f), new Vector2(0.775f, 0.94f));
+            new Vector2(0.675f, 0.04f), new Vector2(0.80f, 0.96f));
         AddStepperCaption(reset, Localize.T("原速", "原速", "Reset"), 12f);
 
         // 看譜面：在開始之前先從正上方看一次這個難度的排列。和練習模式、速度同一
         // 列 —— 它們都是「要不要打這一份、怎麼打」的準備動作。
         Button viewChart = AddFlatButton(practiceRow, "ViewChart",
-            new Vector2(0.79f, 0.06f), new Vector2(1f, 0.94f));
+            new Vector2(0.81f, 0.04f), new Vector2(1f, 0.96f));
         AddStepperCaption(viewChart, Localize.T("看譜面", "看谱面", "View"), 12f);
 
         CanvasGroup analysisGroup = analysisRoot.gameObject.AddComponent<CanvasGroup>();
@@ -467,7 +494,8 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
             speedLabel = speedLabel,
             slower = slower,
             faster = faster,
-            reset = reset
+            reset = reset,
+            rim = rim
         };
         difficultyEntries.Add(entry);
 
@@ -503,8 +531,63 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         RefreshPracticeRow(entry);
 
         EventTrigger hover = plate.gameObject.AddComponent<EventTrigger>();
-        AddHoverTrigger(hover, EventTriggerType.PointerEnter, () => ExpandAnalysis(entry));
+        AddHoverTrigger(hover, EventTriggerType.PointerEnter, () => FocusFromPointer(entry));
         AddHoverTrigger(hover, EventTriggerType.PointerExit, () => CollapseAnalysis(entry));
+
+        // 側耳：手指沒有「滑過」。
+        //
+        // 技術抽屜原本只有 PointerEnter 會展開，而同一張紙條的 onClick 直接發車
+        // —— 用手指按下去＝展開的同時就開始遊戲，抽屜裡的練習模式、速度 ±、看譜
+        // 面四顆鈕**永遠碰不到**。紙條右緣外掛一個看得見的側耳，點它是展開、點紙
+        // 條本身才是發車。滑鼠那條路原封不動。
+        var tabObject = new GameObject("AnalysisTab", typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(Image), typeof(Button));
+        tabObject.layer = plate.gameObject.layer;
+        var tabRect = tabObject.GetComponent<RectTransform>();
+        tabRect.SetParent(plate.rectTransform, false);
+        tabRect.anchorMin = new Vector2(1f, 0f);
+        tabRect.anchorMax = new Vector2(1f, 1f);
+        tabRect.pivot = new Vector2(0f, 0.5f);
+        tabRect.anchoredPosition = new Vector2(-2f, 0f);
+        tabRect.sizeDelta = new Vector2(64f, 0f);
+        var tabImage = tabObject.GetComponent<Image>();
+        tabImage.sprite = ClassicalBookUITheme.GetPaperTextureSprite();
+        tabImage.type = Image.Type.Tiled;
+        tabImage.color = new Color(0.78f, 0.68f, 0.50f, 0.98f);
+        var tabButton = tabObject.GetComponent<Button>();
+        tabButton.targetGraphic = tabImage;
+        ColorBlock tabColours = tabButton.colors;
+        tabColours.normalColor = Color.white;
+        tabColours.highlightedColor = new Color(1.08f, 1.04f, 0.92f, 1f);
+        tabColours.pressedColor = new Color(0.86f, 0.80f, 0.70f, 1f);
+        tabColours.fadeDuration = 0.08f;
+        tabButton.colors = tabColours;
+
+        var tabMark = new GameObject("Mark", typeof(RectTransform), typeof(CanvasRenderer),
+            typeof(TextMeshProUGUI));
+        tabMark.layer = tabObject.layer;
+        var markRect = tabMark.GetComponent<RectTransform>();
+        markRect.SetParent(tabRect, false);
+        markRect.anchorMin = Vector2.zero;
+        markRect.anchorMax = Vector2.one;
+        markRect.offsetMin = Vector2.zero;
+        markRect.offsetMax = Vector2.zero;
+        var mark = tabMark.GetComponent<TextMeshProUGUI>();
+        mark.text = "＋";
+        mark.fontSize = 30f;
+        mark.alignment = TextAlignmentOptions.Center;
+        mark.color = new Color(0.30f, 0.17f, 0.08f, 0.9f);
+        mark.raycastTarget = false;
+        ClassicalBookUITheme.ApplyLocalizedFont(mark);
+
+        DifficultyEntry tabEntry = entry;
+        tabButton.onClick.AddListener(() =>
+        {
+            // 兩條路共用同一個旗標，否則每幀的高度補間會被兩邊搶著寫。
+            if (tabEntry.expanded) CollapseAnalysis(tabEntry);
+            else ExpandAnalysis(tabEntry);
+            mark.text = tabEntry.expanded ? "－" : "＋";
+        });
 
         SongSelectionManager.SongOption captured = difficulty;
         button.onClick.AddListener(() => ChooseDifficulty(captured));
@@ -562,7 +645,12 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
             entry.layout.preferredHeight = Mathf.MoveTowards(entry.layout.preferredHeight,
                 targetHeight, 720f * Time.unscaledDeltaTime);
             // 練習列上的按鈕要按得到，但收起來的時候不能擋住底下的難度卡。
-            entry.analysisGroup.blocksRaycasts = entry.expanded;
+            //
+            // 跟著**看不看得見**走，不是跟著那個布林走：布林是瞬間翻的，alpha 要
+            // 125ms —— 展開時 raycast 先到（面板還是透明的，底下的難度卡卻已經點
+            // 不到），收起時 raycast 先走（面板還看得見，點在圖上會穿透到底下的
+            // 難度卡，直接開場）。
+            entry.analysisGroup.blocksRaycasts = entry.analysisGroup.alpha > 0.6f;
             entry.analysisGroup.alpha = Mathf.MoveTowards(entry.analysisGroup.alpha,
                 entry.expanded ? 1f : 0f, 8f * Time.unscaledDeltaTime);
             if (!entry.expanded && entry.analysisGroup.alpha <= 0.001f &&
@@ -675,7 +763,9 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
 
         // 底色本身很濃，靠 normalColor 的 alpha 壓到幾乎看不見；滑過去才浮上來。
         ColorBlock colours = backButton.colors;
-        colours.normalColor = new Color(1f, 1f, 1f, 0.16f);
+        // 0.16 幾乎是看不見的。那是為滑鼠設計的：移過去才浮出來。手指沒有「移過
+        // 去」這一步，而這是整本書唯一的出口 —— 看不見的出口等於沒有出口。
+        colours.normalColor = new Color(1f, 1f, 1f, 0.42f);
         colours.highlightedColor = new Color(1f, 0.94f, 0.82f, 0.58f);
         colours.pressedColor = new Color(0.82f, 0.70f, 0.52f, 0.85f);
         colours.selectedColor = colours.highlightedColor;
@@ -724,7 +814,7 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
     private void DrawEmptyScore(RectTransform page)
     {
         TextMeshProUGUI heading = AddText(page, group?.displayName ?? string.Empty, 22f,
-            new Color(0.25f, 0.16f, 0.08f, 0.75f), FontStyles.Italic, TextAlignmentOptions.Center);
+            new Color(0.25f, 0.16f, 0.08f, 0.75f), FontStyles.Normal, TextAlignmentOptions.Center);
         SetAnchored(heading.rectTransform, new Vector2(0.5f, 1f), new Vector2(620f, 42f), new Vector2(0f, -42f));
         ClassicalBookUITheme.ApplyContentFont(heading);
 
@@ -775,6 +865,156 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         for (int i = page.childCount - 1; i >= 0; i--) Destroy(page.GetChild(i).gameObject);
     }
 
+    // ── 鍵盤（MIDI）操作 ────────────────────────────────────────────────
+    //
+    // 這本書是按下「決定」之後擋在前面的那一層，而它原本只認滑鼠 —— 用琴選完歌、
+    // 書一翻開，接下來每一個鍵都沒有反應，連退出去都做不到。**選難度就發生在這
+    // 裡**，所以少接這一層，等於整條琴鍵操作在最關鍵的一步斷掉。
+
+    /// <summary>書翻開了、而且還沒開始退場。</summary>
+    public static bool KeyboardReady =>
+        instance != null && !instance.leaving && instance.difficultyEntries.Count > 0 &&
+        Time.unscaledTime >= instance.inputReadyAt;
+
+    /// <summary>游標往上／下一張紙條。</summary>
+    public static void StepFocus(int direction)
+    {
+        if (KeyboardReady) instance.MoveFocus(direction);
+    }
+
+    /// <summary>就這一張，開始。</summary>
+    public static void ConfirmFocus()
+    {
+        if (KeyboardReady) instance.ConfirmFocused();
+    }
+
+    /// <summary>闔上書，回選曲。</summary>
+    public static void CloseFromKeyboard()
+    {
+        if (instance != null && !instance.leaving) instance.CloseBook();
+    }
+
+    private static readonly Color RimIdle = new Color(0.31f, 0.14f, 0.065f, 0.92f);
+    private static readonly Color RimLit = new Color(
+        ClassicalBookUITheme.Gold.r, ClassicalBookUITheme.Gold.g,
+        ClassicalBookUITheme.Gold.b, 1f);
+    private static readonly Vector2 RimIdleOffset = new Vector2(1f, -1f);
+    private static readonly Vector2 RimLitOffset = new Vector2(3f, -3f);
+
+    /// <summary>游標停在第幾張，-1 是還沒動過。</summary>
+    private int focused = -1;
+
+    private void MoveFocus(int direction)
+    {
+        int count = difficultyEntries.Count;
+        if (count == 0 || direction == 0) return;
+        // 第一下只是「停在最上面那一張」，不是「從最上面再往前一張」—— 書剛翻開
+        // 時沒有游標，那一下該讓游標出現，而不是立刻繞到最後一張去。
+        int next = focused < 0
+            ? (direction > 0 ? 0 : count - 1)
+            : ((focused + direction) % count + count) % count;
+        SetFocus(next);
+        UiSfx.Move();
+    }
+
+    private void SetFocus(int index) => SetFocus(index, true);
+
+    /// <param name="expand">
+    /// 要不要同時拉開那一張的技術抽屜。
+    /// </param>
+    /// <remarks>
+    /// 平常是要的：游標落在哪就拉開哪一張，和滑鼠移過去是**同一件事**，不是第二種
+    /// 狀態 —— 兩種輸入看到的書必須是同一本。
+    ///
+    /// 唯一的例外是書剛翻開的那一下（<see cref="FocusDefault"/>）。抽屜一張就有
+    /// 300 單位高，而右頁只有 660：五份譜的歌一開書就拉開第一、二張的話，後面幾張
+    /// 會被推到書頁外面去。開場只亮金邊，按第一下才拉抽屜。
+    /// </remarks>
+    private void SetFocus(int index, bool expand)
+    {
+        if (index < 0 || index >= difficultyEntries.Count) return;
+        focused = index;
+        for (int i = 0; i < difficultyEntries.Count; i++) PaintRim(difficultyEntries[i], i == index);
+        if (expand) ExpandAnalysis(difficultyEntries[index]);
+    }
+
+    /// <summary>滑鼠移過去也算把游標放在這裡 —— 兩種輸入看到的是同一本書。</summary>
+    private void FocusFromPointer(DifficultyEntry entry)
+    {
+        int index = difficultyEntries.IndexOf(entry);
+        if (index >= 0) SetFocus(index);
+        else ExpandAnalysis(entry);
+    }
+
+    /// <summary>
+    /// 書一翻開，游標就停在玩家慣用的那一階。
+    /// </summary>
+    /// <remarks>
+    /// 原本是 -1（沒有游標），按下開始才退回「書上第一張」—— 而紙條是照等級由低
+    /// 往高排的，所以那一張永遠是 NORMAL。平常只打 REAL 的人用琴選歌，等於每一首
+    /// 都被降到最簡單的那一份。
+    ///
+    /// 這一階早就記著了（<see cref="SongDifficultyStrip"/>，選完難度就寫進設定，
+    /// 卡片和房間的燈都照它走），只是這本書沒有去問。這首沒有那一階就取最近的一階
+    /// （同距離時取簡單的那邊，和卡片牌同一條規則）。
+    ///
+    /// 沒挑過難度的新玩家停在最簡單的那一張 —— 但**還是要有游標**：金邊亮在哪，
+    /// 按下去開始的就是哪一張，不能讓人按下去才知道。
+    /// </remarks>
+    private void FocusDefault()
+    {
+        if (difficultyEntries.Count == 0) return;
+        int index = SongDifficultyStrip.HasPreference
+            ? IndexOfChart(SongDifficultyStrip.PreferredChart(group))
+            : -1;
+        SetFocus(index >= 0 ? index : 0, false);
+    }
+
+    /// <summary>那一份譜是書上的第幾張紙條。</summary>
+    /// <remarks>
+    /// 先比物件本身：<see cref="SongDifficultyStrip.PreferredChart"/> 回的就是這首
+    /// 自己的某一份譜。比不到才退回難度階，因為同一階可能有兩份（MASTER 和
+    /// LUNATIC 都落在 REAL），那就取等級高的那一份。
+    /// </remarks>
+    private int IndexOfChart(SongSelectionManager.SongOption chart)
+    {
+        if (chart == null) return -1;
+        for (int i = 0; i < difficultyEntries.Count; i++)
+            if (difficultyEntries[i]?.option == chart) return i;
+
+        SongDifficultyStrip.Tier tier = SongDifficultyStrip.TierOf(chart.difficultyName);
+        int best = -1;
+        int bestLevel = -1;
+        for (int i = 0; i < difficultyEntries.Count; i++)
+        {
+            SongSelectionManager.SongOption option = difficultyEntries[i]?.option;
+            if (option == null) continue;
+            if (SongDifficultyStrip.TierOf(option.difficultyName) != tier) continue;
+            if (option.difficultyLevel <= bestLevel) continue;
+            bestLevel = option.difficultyLevel;
+            best = i;
+        }
+        return best;
+    }
+
+    private void ConfirmFocused()
+    {
+        // 游標在 Build 的時候就放好了（FocusDefault）。這一行是最後一道保險：
+        // 清單是空的以外，不該走到這裡。
+        if (focused < 0) SetFocus(0);
+        if (focused < 0 || focused >= difficultyEntries.Count) return;
+        DifficultyEntry entry = difficultyEntries[focused];
+        if (entry?.option != null) ChooseDifficulty(entry.option);
+    }
+
+    /// <summary>游標那一張的金邊亮起來，其餘收回去。</summary>
+    private static void PaintRim(DifficultyEntry entry, bool lit)
+    {
+        if (entry == null || entry.rim == null) return;
+        entry.rim.effectColor = lit ? RimLit : RimIdle;
+        entry.rim.effectDistance = lit ? RimLitOffset : RimIdleOffset;
+    }
+
     private void CloseBook()
     {
         if (leaving) return;
@@ -787,10 +1027,10 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         canvasGroup.alpha = 0f;
         book.localScale = new Vector3(0.08f, 0.94f, 1f);
         float elapsed = 0f;
-        while (elapsed < 0.32f)
+        while (elapsed < OpenSeconds)
         {
             elapsed += Time.unscaledDeltaTime;
-            float t = Mathf.Clamp01(elapsed / 0.32f);
+            float t = Mathf.Clamp01(elapsed / OpenSeconds);
             float eased = 1f - Mathf.Pow(1f - t, 3f);
             canvasGroup.alpha = t;
             book.localScale = new Vector3(Mathf.Lerp(0.08f, 1f, eased),
@@ -983,7 +1223,7 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
         text.fontStyle = style;
         text.alignment = alignment;
         text.raycastTarget = false;
-        text.enableWordWrapping = false;
+        text.textWrappingMode = TextWrappingModes.NoWrap;
         ClassicalBookUITheme.ApplyLocalizedFont(text);
         return text;
     }

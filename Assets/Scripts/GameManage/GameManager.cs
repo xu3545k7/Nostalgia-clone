@@ -19,7 +19,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
         {
             if (_instance == null)
             {
-                _instance = FindFirstObjectByType<GameManager>();
+                _instance = FindAnyObjectByType<GameManager>();
             }
             return _instance;
         }
@@ -139,7 +139,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
             NoteSpawner = GetComponent<NoteSpawner>();
             if (NoteSpawner == null)
             {
-                NoteSpawner = FindFirstObjectByType<NoteSpawner>();
+                NoteSpawner = FindAnyObjectByType<NoteSpawner>();
             }
         }
         if (BeatLineSpawner == null)
@@ -147,7 +147,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
             BeatLineSpawner = GetComponent<BeatLineSpawner>();
             if (BeatLineSpawner == null)
             {
-                BeatLineSpawner = FindFirstObjectByType<BeatLineSpawner>();
+                BeatLineSpawner = FindAnyObjectByType<BeatLineSpawner>();
             }
         }
 
@@ -270,7 +270,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
 
         if (UIManager == null)
         {
-            UIManager = FindFirstObjectByType<UIManager>();
+            UIManager = FindAnyObjectByType<UIManager>();
         }
 
         if (UIManager != null)
@@ -280,6 +280,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
         else
         {
             float defaultSpeed = SettingsManager.Instance != null ? SettingsManager.Instance.DefaultSpeed : 30f;
+            defaultSpeed = ScrollSpeedForCurrentChart(defaultSpeed);
             if (NoteSpawner != null) NoteSpawner.speed = defaultSpeed;
             if (BeatLineSpawner != null) BeatLineSpawner.Speed = defaultSpeed;
         }
@@ -475,11 +476,11 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
         cachedAudioSource = GetComponent<AudioSource>();
         NoteSpawner = GetComponent<NoteSpawner>();
         BeatLineSpawner = GetComponent<BeatLineSpawner>();
-        UIManager = FindFirstObjectByType<UIManager>(); // Find the UIManager in the scene
+        UIManager = FindAnyObjectByType<UIManager>(); // Find the UIManager in the scene
         
         // Initialize HitSoundManager (will be enabled later when Unity compiles the new script)
         /*
-        HitSoundManager = FindFirstObjectByType<HitSoundManager>();
+        HitSoundManager = FindAnyObjectByType<HitSoundManager>();
         if (HitSoundManager == null)
         {
             // Create HitSoundManager if it doesn't exist
@@ -985,7 +986,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
             NoteSpawner = GetComponent<NoteSpawner>();
             if (NoteSpawner == null)
             {
-                NoteSpawner = FindFirstObjectByType<NoteSpawner>();
+                NoteSpawner = FindAnyObjectByType<NoteSpawner>();
             }
         }
         if (BeatLineSpawner == null)
@@ -993,7 +994,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
             BeatLineSpawner = GetComponent<BeatLineSpawner>();
             if (BeatLineSpawner == null)
             {
-                BeatLineSpawner = FindFirstObjectByType<BeatLineSpawner>();
+                BeatLineSpawner = FindAnyObjectByType<BeatLineSpawner>();
             }
         }
 
@@ -1083,7 +1084,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
 
         if (UIManager == null)
         {
-            UIManager = FindFirstObjectByType<UIManager>();
+            UIManager = FindAnyObjectByType<UIManager>();
         }
 
         if (UIManager != null)
@@ -1095,6 +1096,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
         {
             // As a fallback (UIManager not present), apply DefaultSpeed directly to spawners
             float defaultSpeed = SettingsManager.Instance != null ? SettingsManager.Instance.DefaultSpeed : 30f;
+            defaultSpeed = ScrollSpeedForCurrentChart(defaultSpeed);
             if (NoteSpawner != null)
             {
                 NoteSpawner.speed = defaultSpeed;
@@ -1139,6 +1141,21 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
         }
 
         ClearSpawnedObjects();
+
+        // 把鋼琴這一側整個歸零。
+        //
+        // **重新開始的意思包括「之前排的東西都不算數了」。** 還在延音的聲部、排進去
+        // 的隱藏音和顫音，它們的時間戳留在上一輪 —— 不清掉的話會響進新的一輪，而且
+        // 新的一輪一開始就是前導的安靜段落，上一輪的尾巴在那裡特別明顯。
+        //
+        // 和 PrepareSettingsPreviewSegment 做的是同一件事，理由也一樣：見那裡的說明。
+        // StartSong 本身完全不碰鋼琴（它只負責排程），所以沒有人會順手清掉。
+        try
+        {
+            PianoVoiceManager.Instance?.StopAll();
+            PianoKeysound.ClearAllLanes();
+        }
+        catch { }
 
         // Restart the song
         StartSong(chartFileName, currentSongClip, currentSongDisplayName, currentPianoClip,
@@ -1317,6 +1334,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
     // --- Example of accessing data ---
     void Update()
     {
+        using var _hp = HitchProbe.Measure("gameManager");
         MirrorMidiKeysToKeyboard();
 
         // Optional auto-stop when chart time reaches end
@@ -1373,8 +1391,12 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
         // MIDI 輸入模式自動啟用/停用
         bool wantsMidi = SettingsManager.Instance != null &&
                          SettingsManager.Instance.InputMode != InputModeType.Keyboard;
+        // 第三個條件比的是**身分**不是「有沒有」：管理器會被換掉（選曲畫面會建一份
+        // 常駐的，場景裡那一份跟著 GameplayRoot 關掉），只問 null 的話會一直停在
+        // 已經不做事的那一份上，於是遊玩中完全收不到音。
         if (!midiModeStateInitialized || wantsMidi != midiModeEnabled ||
-            (wantsMidi && MIDIInputManager.Instance == null))
+            (wantsMidi && (MIDIInputManager.Instance == null ||
+                           midiSubscribedTo != MIDIInputManager.Instance)))
         {
             EnsureMIDIInputManagerEnabled(wantsMidi);
             midiModeEnabled = wantsMidi;
@@ -1384,6 +1406,13 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
     }
 
     private bool midiSubscribed = false;
+
+    /// <summary>上面那個 bool 訂的是**哪一個**管理器。</summary>
+    /// <remarks>
+    /// 單靠 bool 記不住對象：管理器被換掉或被 Destroy 之後，bool 還是 true，於是
+    /// 永遠不會重訂，而事件從新的那一份出來，舊的那一份一聲不響。
+    /// </remarks>
+    private MIDIInputManager midiSubscribedTo;
     private bool midiModeStateInitialized;
     private bool midiModeEnabled;
     private bool midiTimingPathLogged;
@@ -1391,31 +1420,42 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
     private void EnsureMIDIInputManagerEnabled(bool enable)
     {
         var midiObj = MIDIInputManager.Instance;
-        if (enable && midiObj == null)
-            midiObj = FindFirstObjectByType<MIDIInputManager>();
+        if (enable && (midiObj == null || !midiObj.isActiveAndEnabled))
+            midiObj = FindAnyObjectByType<MIDIInputManager>();
         if (enable)
         {
-            if (midiObj == null)
+            if (midiObj == null || !midiObj.isActiveAndEnabled)
             {
                 var go = new GameObject("MIDIInputManager");
                 go.AddComponent<MIDIInputManager>();
+            }
+            // 換人了就先退訂舊的那一個，否則下面的 midiSubscribed 會擋住重訂。
+            if (midiSubscribedTo != null && midiSubscribedTo != MIDIInputManager.Instance)
+            {
+                midiSubscribedTo.OnMidiNoteOnTimed -= HandleMidiNoteOnTimed;
+                midiSubscribedTo.OnMidiNoteOffTimed -= HandleMidiNoteOffTimed;
+                midiSubscribedTo = null;
+                midiSubscribed = false;
             }
             if (!midiSubscribed && MIDIInputManager.Instance != null)
             {
                 MIDIInputManager.Instance.OnMidiNoteOnTimed += HandleMidiNoteOnTimed;
                 MIDIInputManager.Instance.OnMidiNoteOffTimed += HandleMidiNoteOffTimed;
+                midiSubscribedTo = MIDIInputManager.Instance;
                 midiSubscribed = true;
             }
         }
         else
         {
             ReleaseAllActiveMidiLanes(midiObj);
-            if (midiSubscribed && MIDIInputManager.Instance != null)
+            // 退訂的對象是當初訂的那一個，不是現在的 Instance —— 兩者可能已經不同人。
+            if (midiSubscribed && midiSubscribedTo != null)
             {
-                MIDIInputManager.Instance.OnMidiNoteOnTimed -= HandleMidiNoteOnTimed;
-                MIDIInputManager.Instance.OnMidiNoteOffTimed -= HandleMidiNoteOffTimed;
-                midiSubscribed = false;
+                midiSubscribedTo.OnMidiNoteOnTimed -= HandleMidiNoteOnTimed;
+                midiSubscribedTo.OnMidiNoteOffTimed -= HandleMidiNoteOffTimed;
             }
+            midiSubscribedTo = null;
+            midiSubscribed = false;
             if (midiObj != null)
             {
                 Destroy(midiObj.gameObject);
@@ -1597,11 +1637,11 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
     /// <summary>找出用錯誤材質（洋紅）畫出來的東西，連路徑和位置一起印出來。</summary>
     private static void ReportBrokenMaterials()
     {
-        var stage = FindFirstObjectByType<ChartOverviewStage>(FindObjectsInactive.Include);
+        var stage = FindAnyObjectByType<ChartOverviewStage>(FindObjectsInactive.Include);
         Debug.LogWarning($"[材質診斷] 預覽舞台={(stage != null ? $"存在，音符 {stage.BuiltNotes}" : "沒有")}");
 
         int reported = 0;
-        var renderers = FindObjectsByType<Renderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+        var renderers = FindObjectsByType<Renderer>(FindObjectsInactive.Exclude);
         foreach (var renderer in renderers)
         {
             if (renderer == null) continue;
@@ -1919,7 +1959,8 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
                 BuildLogger.Log(
                     $"[GameManager] '{chartFile}': folded {removed} hidden note(s) " +
                     $"(by hostIndex {chart.hiddenByIndex}, by fallback " +
-                    $"{chart.hiddenByFallback}, no host {chart.hiddenWithoutHost}); " +
+                    $"{chart.hiddenByFallback}, always-on {chart.hiddenAlwaysOn}, " +
+                    $"no host {chart.hiddenWithoutHost}); " +
                     $"autoplay queue {chart.autoHidden.Count}; " +
                     $"PlayHiddenSubNotes={(settings == null ? "?" : settings.PlayHiddenSubNotes.ToString())}, " +
                     $"synthesisedPiano={(settings == null ? "?" : settings.UsesSynthesisedPiano.ToString())}");
@@ -2172,6 +2213,9 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
         // The count-in begins only after parsing, audio decoding and prewarming
         // are complete, so its final second lands where the roll-in begins.
         GameplayEntryPresentation.BeginCountdown((float)(lead - roll), (float)roll);
+        // 譜面一樣一樣進來。接在倒數開始的同一刻：進場全長約一秒，倒數最短
+        // 也比它長，所以第一個小節落下來時舞台已經就位。
+        try { GameplayEntryReveal.Play(); } catch { }
 
         AudioSource musicSource = null;
 
@@ -3002,7 +3046,7 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
             {
                 // Find any active JudgmentLine instances in the scene
                 // Use the newer API to avoid deprecation in newer Unity versions
-                var judgmentObjs = GameObject.FindObjectsByType<Transform>(UnityEngine.FindObjectsSortMode.None);
+                var judgmentObjs = GameObject.FindObjectsByType<Transform>();
                 Transform judgmentTransform = null;
                 foreach (var t in judgmentObjs)
                 {
@@ -3049,4 +3093,22 @@ public class GameManager : MonoBehaviour // Renamed class to match file name "Ga
             // Auto-resize disabled to avoid unexpected overrides -- user may set JudgmentLine size manually in scene
         }
     }
+
+    /// <summary>
+    /// 設定的流速套上這份譜的比例。
+    /// </summary>
+    /// <remarks>
+    /// 固定的單位/秒是按時間走的，而可讀性是由**畫面上同時有幾個音符**決定
+    /// 的 —— 見 <see cref="ChartScrollSpeed"/>。設定裡關掉就回到舊行為。
+    ///
+    /// **和 BPM 無關。** 這裡不讀 <c>first_bpm</c>、不讀拍點表、也不碰
+    /// <c>ChartTempo</c>；完全只看音符落在時間軸上的密度。
+    /// </remarks>
+    private float ScrollSpeedForCurrentChart(float requested)
+    {
+        var settings = SettingsManager.Instance;
+        if (settings != null && !settings.DensityScaledScroll) return requested;
+        return ChartScrollSpeed.Resolve(CurrentChart, requested);
+    }
+
 }

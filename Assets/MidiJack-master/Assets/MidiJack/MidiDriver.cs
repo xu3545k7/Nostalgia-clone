@@ -329,6 +329,44 @@ namespace MidiJack
             }
         }
 
+        [DllImport("MidiJackPlugin", EntryPoint = "MidiJackGetEndpointIDAtIndex")]
+        static extern uint GetEndpointIdAtIndex(int index);
+
+        [DllImport("MidiJackPlugin", EntryPoint = "MidiJackGetEndpointName")]
+        static extern System.IntPtr GetEndpointNamePtr(uint id);
+
+        /// <summary>
+        /// How many MIDI input devices the native plugin currently holds open.
+        /// </summary>
+        /// <remarks>
+        /// 這是整條 MIDI 路徑上唯一無法從 C# 看見的一段：`midiInOpen` 失敗（裝置
+        /// 沒插、或被另一個程式獨佔）時外掛只是靜靜地不開，沒有回傳值、沒有記錄。
+        /// 插件自己數的是**開成功的 handle**，所以 0 就是「一個都沒開起來」。
+        /// </remarks>
+        public static int OpenDeviceCount
+        {
+            get
+            {
+                if (!_nativeAvailable) return -1;
+                try { return CountEndpoints(); }
+                catch { return -1; }
+            }
+        }
+
+        /// <summary>The name of the n-th open input device, or empty.</summary>
+        public static string OpenDeviceName(int index)
+        {
+            if (!_nativeAvailable) return string.Empty;
+            try
+            {
+                System.IntPtr ptr = GetEndpointNamePtr(GetEndpointIdAtIndex(index));
+                return ptr == System.IntPtr.Zero
+                    ? string.Empty
+                    : Marshal.PtrToStringAnsi(ptr) ?? string.Empty;
+            }
+            catch { return string.Empty; }
+        }
+
         static MidiDriver()
         {
             // Try to call the native function once to detect missing plugin early in player builds.
@@ -360,6 +398,8 @@ namespace MidiJack
         // Fallback definition for non-supported platforms (no-op)
         public static ulong DequeueIncomingData() { return 0UL; }
         static ulong GetLastDequeuedTimestampQpcSafe() { return 0UL; }
+        public static int OpenDeviceCount { get { return -1; } }
+        public static string OpenDeviceName(int index) { return string.Empty; }
         static bool _nativeAvailable = false;
         #endif
 

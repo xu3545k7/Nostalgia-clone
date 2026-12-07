@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -162,16 +162,16 @@ public static class ExternalSongLibrary
 
         public string ToDisplayText()
         {
-            if (IsValid && warnings.Count == 0) return "驗證成功，檔案可匯入。";
+            if (IsValid && warnings.Count == 0) return Localize.S("驗證成功，檔案可匯入。");
             var lines = new List<string>();
             if (errors.Count > 0)
             {
-                lines.Add("無法匯入：");
+                lines.Add(Localize.S("無法匯入："));
                 lines.AddRange(errors.Select(value => "• " + value));
             }
             if (warnings.Count > 0)
             {
-                lines.Add("提醒：");
+                lines.Add(Localize.S("提醒："));
                 lines.AddRange(warnings.Select(value => "• " + value));
             }
             return string.Join("\n", lines);
@@ -192,6 +192,15 @@ public static class ExternalSongLibrary
             }
             string portable = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "UserSongs"));
             string legacy = Path.Combine(Application.persistentDataPath, "UserSongs");
+            // 手機／平板：App 本體唯讀，曲庫只能放 App 自己的 Documents。
+            // iOS 這個資料夾會出現在「檔案」App 和 iTunes 檔案共享裡（見 iOSBuildPostprocess），
+            // 把 UserSongs 整包丟進去就能玩。
+            if (Application.isMobilePlatform)
+            {
+                Directory.CreateDirectory(legacy);
+                resolvedRootPath = legacy;
+                return resolvedRootPath;
+            }
             try
             {
                 bool portableWasMissing = !Directory.Exists(portable);
@@ -294,31 +303,31 @@ public static class ExternalSongLibrary
         string category = (value ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(category))
         {
-            message = "分類名稱不能空白。";
+            message = Localize.S("分類名稱不能空白。");
             return false;
         }
         if (category.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || category.Length > 40)
         {
-            message = "分類名稱含有不支援的字元，或長度超過 40 個字。";
+            message = Localize.S("分類名稱含有不支援的字元，或長度超過 40 個字。");
             return false;
         }
 
         IndexData index = ReadIndex(null);
         if (string.Equals(category, AllCategory, StringComparison.OrdinalIgnoreCase))
         {
-            message = "ALL 是自動彙整頁，不能建立或指派給單一曲目。";
+            message = Localize.S("ALL 是自動彙整頁，不能建立或指派給單一曲目。");
             return false;
         }
         if (index.categories.Any(item => string.Equals(item, category, StringComparison.OrdinalIgnoreCase)) ||
             string.Equals(category, DefaultCategory, StringComparison.OrdinalIgnoreCase))
         {
-            message = "這個分類已經存在。";
+            message = Localize.S("這個分類已經存在。");
             return false;
         }
 
         index.categories.Add(category);
         WriteIndex(index);
-        message = $"已建立分類「{category}」。";
+        message = Localize.SF("已建立分類「{0}」。", category);
         return true;
     }
 
@@ -335,7 +344,7 @@ public static class ExternalSongLibrary
             string register = Path.Combine(folder, "register.json");
             if (!Directory.Exists(folder) || !File.Exists(register))
             {
-                warnings.Add($"{entry.folderName}：找不到 register.json。");
+                warnings.Add(Localize.SF("{0}：找不到 register.json。", entry.folderName));
                 continue;
             }
 
@@ -364,9 +373,371 @@ public static class ExternalSongLibrary
             }
             catch (Exception ex)
             {
-                warnings.Add($"{entry.folderName}：register.json 無法讀取（{ex.Message}）。");
+                warnings.Add(Localize.SF("{0}：register.json 無法讀取（{1}）。", entry.folderName, ex.Message));
             }
         }
+        LoadLinkedLibraries(result, warnings);
+        return result;
+    }
+
+    // ── 連結的外部曲庫 ──────────────────────────────────────────────────────
+    //
+    // 「連結」不是「匯入」：曲子留在原處，被記下來的只有路徑。這個曲庫動輒好幾 GB，
+    // 為了讓遊戲看得到而複製一份進 UserSongs，代價是磁碟翻倍，而且從此有兩份會各自
+    // 長歪 —— 改了其中一份的 register.json，另一份完全不知道。
+    //
+    // 一個連結指向的是**一個和 UserSongs 同形狀的資料夾**：底下一層一個曲目資料夾、
+    // 各自有 register.json。那邊的 library.json / songlist.json 在的話就照它分類，
+    // 不在就全部歸 Other。
+    //
+    // 連結清單存在**曲庫自己裡面**（`<曲庫>/links.json`），不是存在玩家的設定裡：
+    // 「這個曲庫還包含那些」是曲庫的性質，整包搬到別台機器時這份關係要跟著走。
+    // 代價是 NosMania 把 library_root 換掉時看到的是另一份清單 —— 那是對的，
+    // 換掉的是另一個曲庫。
+
+    private const string LinksFileName = "links.json";
+
+    /// <summary>連結來的曲目 id 一律是這個開頭。它們只能播放。</summary>
+    public const string LinkedIdPrefix = "linked:";
+
+    [Serializable]
+    private sealed class LinksData
+    {
+        public List<string> libraries = new List<string>();
+    }
+
+    /// <summary>一個連結現在的狀況，給管理畫面印出來。</summary>
+    public struct LinkedLibrary
+    {
+        public string path;
+        /// <summary>資料夾還在不在。外接硬碟拔掉就是這一種。</summary>
+        public bool exists;
+        /// <summary>底下有幾個帶 register.json 的曲目資料夾。</summary>
+        public int songCount;
+    }
+
+    /// <summary>這首是不是連結來的 —— 連結來的不能修改也不能刪除。</summary>
+    public static bool IsLinkedId(string id)
+    {
+        return !string.IsNullOrEmpty(id) &&
+               id.StartsWith(LinkedIdPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>目前連結了哪些曲庫（絕對路徑，順序就是檔案裡的順序）。</summary>
+    public static List<string> GetLinkedLibraries()
+    {
+        var result = new List<string>();
+        try
+        {
+            string path = Path.Combine(RootPath, LinksFileName);
+            if (!File.Exists(path)) return result;
+            LinksData data = JsonConvert.DeserializeObject<LinksData>(File.ReadAllText(path));
+            if (data?.libraries == null) return result;
+            foreach (string entry in data.libraries)
+            {
+                if (string.IsNullOrWhiteSpace(entry)) continue;
+                string full;
+                try { full = Path.GetFullPath(entry.Trim()); }
+                catch { continue; }
+                if (!result.Any(item => string.Equals(item, full, StringComparison.OrdinalIgnoreCase)))
+                    result.Add(full);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("[ExternalSongLibrary] Could not read linked libraries: " + ex.Message);
+        }
+        return result;
+    }
+
+    /// <summary>每一個連結的狀況。找不到的也留著 —— 外接硬碟插回來就會自己好。</summary>
+    public static List<LinkedLibrary> GetLinkedLibraryStatus()
+    {
+        var result = new List<LinkedLibrary>();
+        foreach (string path in GetLinkedLibraries())
+        {
+            bool exists = Directory.Exists(path);
+            result.Add(new LinkedLibrary
+            {
+                path = path,
+                exists = exists,
+                songCount = exists ? CountSongFolders(path) : 0
+            });
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 連結一個外部曲庫。
+    /// </summary>
+    /// <remarks>
+    /// 擋掉的每一種都是「連結得成功，但之後會出事」的情況：和本機曲庫重疊會讓同一首
+    /// 載兩次（而且其中一份還是可編輯的），兩個連結互相包含也一樣；選到的是一首曲子
+    /// 自己的資料夾則是最常見的誤選，所以講清楚該往上一層選。
+    /// </remarks>
+    public static bool LinkLibrary(string path, out string message)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            message = Localize.S("請先選擇要連結的曲庫資料夾。");
+            return false;
+        }
+
+        string full;
+        try
+        {
+            full = Path.GetFullPath(path.Trim().Trim('"'));
+        }
+        catch (Exception ex)
+        {
+            message = Localize.S("這個路徑看不懂：") + ex.Message;
+            return false;
+        }
+
+        // 選到檔案（例如那個曲庫的 library.json）就取它所在的資料夾。
+        if (!Directory.Exists(full) && File.Exists(full))
+            full = Path.GetDirectoryName(full) ?? full;
+        if (!Directory.Exists(full))
+        {
+            message = Localize.SF("找不到這個資料夾：{0}", full);
+            return false;
+        }
+
+        string own = Path.GetFullPath(RootPath);
+        if (SameOrInside(full, own) || SameOrInside(own, full))
+        {
+            message = Localize.S("這個資料夾就是本機曲庫（或包含它），不需要連結。");
+            return false;
+        }
+        if (File.Exists(Path.Combine(full, "register.json")))
+        {
+            message = Localize.S("這是一首曲子自己的資料夾。連結的是整個曲庫，請選它上面那一層。");
+            return false;
+        }
+
+        int songs = CountSongFolders(full);
+        if (songs == 0)
+        {
+            string deeper = FindDeeperSongFolder(full);
+            message = deeper != null
+                ? Localize.SF("這個資料夾底下沒有曲目，曲目在再下一層（例如「{0}」）。請直接選那一層。", deeper)
+                : Localize.S("這個資料夾底下找不到任何帶 register.json 的曲目資料夾。");
+            return false;
+        }
+
+        List<string> links = GetLinkedLibraries();
+        foreach (string existing in links)
+        {
+            if (string.Equals(existing, full, StringComparison.OrdinalIgnoreCase))
+            {
+                message = Localize.S("這個曲庫已經連結過了。");
+                return false;
+            }
+            if (SameOrInside(full, existing) || SameOrInside(existing, full))
+            {
+                message = Localize.SF("和已經連結的「{0}」重疊，同一首會被載兩次。", existing);
+                return false;
+            }
+        }
+
+        links.Add(full);
+        if (!WriteLinkedLibraries(links, out message)) return false;
+        message = Localize.SF("已連結「{0}」，找到 {1} 首曲目。", full, songs);
+        return true;
+    }
+
+    /// <summary>解除一個連結。原本那個資料夾一個字都不會動。</summary>
+    public static bool UnlinkLibrary(string path, out string message)
+    {
+        List<string> links = GetLinkedLibraries();
+        int removed = links.RemoveAll(item =>
+            string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+        if (removed == 0)
+        {
+            message = Localize.S("這個曲庫不在連結清單裡。");
+            return false;
+        }
+        if (!WriteLinkedLibraries(links, out message)) return false;
+        message = Localize.SF("已解除連結「{0}」。那個資料夾裡的檔案沒有被動過。", path);
+        return true;
+    }
+
+    private static bool WriteLinkedLibraries(List<string> paths, out string message)
+    {
+        try
+        {
+            EnsureCreated();
+            string target = Path.Combine(RootPath, LinksFileName);
+            string json = JsonConvert.SerializeObject(
+                new LinksData { libraries = paths ?? new List<string>() }, Formatting.Indented);
+            string temporary = target + ".tmp";
+            File.WriteAllText(temporary, json);
+            if (File.Exists(target)) File.Replace(temporary, target, null);
+            else File.Move(temporary, target);
+            message = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = Localize.S("連結清單寫不進去：") + ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>底下一層有幾個帶 register.json 的資料夾。</summary>
+    private static int CountSongFolders(string root)
+    {
+        try
+        {
+            int count = 0;
+            foreach (string directory in Directory.GetDirectories(root))
+                if (File.Exists(Path.Combine(directory, "register.json"))) count++;
+            return count;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>再往下一層找曲目，用來告訴玩家「你選高了一層」。</summary>
+    private static string FindDeeperSongFolder(string root)
+    {
+        try
+        {
+            foreach (string directory in Directory.GetDirectories(root))
+                if (CountSongFolders(directory) > 0) return new DirectoryInfo(directory).Name;
+        }
+        catch { }
+        return null;
+    }
+
+    private static bool SameOrInside(string path, string parent)
+    {
+        try
+        {
+            char separator = Path.DirectorySeparatorChar;
+            string child = Path.GetFullPath(path).TrimEnd(separator);
+            string outer = Path.GetFullPath(parent).TrimEnd(separator);
+            if (string.Equals(child, outer, StringComparison.OrdinalIgnoreCase)) return true;
+            return child.StartsWith(outer + separator, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 把每一個連結來的曲庫也載進來。
+    /// </summary>
+    /// <remarks>
+    /// **資料夾同名就只收第一份，本機永遠贏。** 曲目的 id 是從資料夾名字長出來的，
+    /// 而 id 是「重整之後要停在哪一首」唯一的憑據（<c>SongMetadata.externalId</c>）。
+    /// 兩個曲庫放了同名的資料夾時 id 會撞在一起，於是重整後跳到的可能是另一首。
+    /// 本機那一份贏，因為它是玩家自己匯進來、而且改得動的。
+    /// </remarks>
+    private static void LoadLinkedLibraries(List<LoadedSong> result, List<string> warnings)
+    {
+        List<string> links = GetLinkedLibraries();
+        if (links.Count == 0) return;
+
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (LoadedSong song in result)
+            if (!string.IsNullOrEmpty(song?.entry?.folderName)) taken.Add(song.entry.folderName);
+
+        foreach (string root in links)
+        {
+            if (!Directory.Exists(root))
+            {
+                warnings.Add(Localize.SF("連結的曲庫找不到：{0}", root));
+                continue;
+            }
+
+            string[] folders;
+            try
+            {
+                folders = Directory.GetDirectories(root);
+                Array.Sort(folders, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception ex)
+            {
+                warnings.Add(Localize.SF("連結的曲庫讀不到（{0}）：{1}", root, ex.Message));
+                continue;
+            }
+
+            Dictionary<string, List<string>> categories = ReadLinkedCategories(root);
+            foreach (string folder in folders)
+            {
+                string register = Path.Combine(folder, "register.json");
+                if (!File.Exists(register)) continue;
+                string folderName = new DirectoryInfo(folder).Name;
+                if (!taken.Add(folderName))
+                {
+                    warnings.Add(Localize.SF("{0}：已經有同名的曲目資料夾，連結的這一份跳過。",
+                        folderName));
+                    continue;
+                }
+
+                try
+                {
+                    JObject metadata = JObject.Parse(File.ReadAllText(register));
+                    // 量測表要在改寫路徑**之前**收，和本機那條路一樣。
+                    IndexLoudness(metadata, folder);
+                    RewriteAssetPaths(metadata, folder);
+                    List<string> names =
+                        categories.TryGetValue(folderName, out List<string> mapped) && mapped.Count > 0
+                            ? mapped
+                            : new List<string> { DefaultCategory };
+                    string json = metadata.ToString(Formatting.None);
+                    for (int i = 0; i < names.Count; i++)
+                    {
+                        result.Add(new LoadedSong
+                        {
+                            entry = new Entry
+                            {
+                                id = LinkedIdPrefix + folderName,
+                                folderName = folderName,
+                                category = names[i],
+                                categories = new List<string>(names)
+                            },
+                            registerPath = register,
+                            metadataJson = json
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add(Localize.SF("{0}：register.json 無法讀取（{1}）。",
+                        folderName, ex.Message));
+                }
+            }
+        }
+    }
+
+    /// <summary>連結來的曲庫怎麼分類：先看它的 library.json，再補它的 songlist.json。</summary>
+    private static Dictionary<string, List<string>> ReadLinkedCategories(string root)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string indexPath = Path.Combine(root, IndexFileName);
+            if (File.Exists(indexPath))
+            {
+                IndexData index = JsonConvert.DeserializeObject<IndexData>(
+                    File.ReadAllText(indexPath));
+                if (index?.songs != null)
+                {
+                    foreach (Entry entry in index.songs)
+                    {
+                        if (string.IsNullOrWhiteSpace(entry?.folderName)) continue;
+                        result[entry.folderName] = GetEntryCategories(entry);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("[ExternalSongLibrary] Could not read the linked library index (" +
+                             root + "): " + ex.Message);
+        }
+
+        foreach (KeyValuePair<string, List<string>> pair in ReadPortableCategoryMap(root))
+            if (!result.ContainsKey(pair.Key)) result[pair.Key] = pair.Value;
         return result;
     }
 
@@ -375,20 +746,20 @@ public static class ExternalSongLibrary
         var result = new ValidationResult();
         if (request == null)
         {
-            result.errors.Add("沒有收到曲目資料。");
+            result.errors.Add(Localize.S("沒有收到曲目資料。"));
             return result;
         }
 
-        if (string.IsNullOrWhiteSpace(request.displayName)) result.errors.Add("請輸入曲子名稱。");
-        if (string.IsNullOrWhiteSpace(request.author)) result.errors.Add("請輸入作者。");
-        if (string.IsNullOrWhiteSpace(request.difficultyName)) result.errors.Add("請輸入難度名稱。");
+        if (string.IsNullOrWhiteSpace(request.displayName)) result.errors.Add(Localize.S("請輸入曲子名稱。"));
+        if (string.IsNullOrWhiteSpace(request.author)) result.errors.Add(Localize.S("請輸入作者。"));
+        if (string.IsNullOrWhiteSpace(request.difficultyName)) result.errors.Add(Localize.S("請輸入難度名稱。"));
         if (request.difficultyLevel < 1 || request.difficultyLevel > 99)
-            result.errors.Add("難度等級必須介於 1 到 99。");
+            result.errors.Add(Localize.S("難度等級必須介於 1 到 99。"));
 
-        ValidateFile(result, request.chartPath, "譜面", new[] { ".json", ".xml" }, true);
-        ValidateFile(result, request.audioPath, "歌曲音訊", AudioExtensions, true);
-        ValidateFile(result, request.pianoAudioPath, "鋼琴音訊", AudioExtensions, false);
-        ValidateFile(result, request.coverPath, "曲繪", ImageExtensions, false);
+        ValidateFile(result, request.chartPath, Localize.S("譜面"), new[] { ".json", ".xml" }, true);
+        ValidateFile(result, request.audioPath, Localize.S("歌曲音訊"), AudioExtensions, true);
+        ValidateFile(result, request.pianoAudioPath, Localize.S("鋼琴音訊"), AudioExtensions, false);
+        ValidateFile(result, request.coverPath, Localize.S("曲繪"), ImageExtensions, false);
 
         if (File.Exists(CleanPath(request.chartPath)))
         {
@@ -399,18 +770,18 @@ public static class ExternalSongLibrary
             }
             catch (Exception ex)
             {
-                result.errors.Add("譜面內容無法解析：" + ex.Message);
+                result.errors.Add(Localize.S("譜面內容無法解析：") + ex.Message);
             }
         }
         if (File.Exists(CleanPath(request.audioPath)))
-            ValidateNonEmptyFile(result, CleanPath(request.audioPath), "歌曲音訊");
+            ValidateNonEmptyFile(result, CleanPath(request.audioPath), Localize.S("歌曲音訊"));
         if (File.Exists(CleanPath(request.pianoAudioPath)))
-            ValidateNonEmptyFile(result, CleanPath(request.pianoAudioPath), "鋼琴音訊");
+            ValidateNonEmptyFile(result, CleanPath(request.pianoAudioPath), Localize.S("鋼琴音訊"));
         if (File.Exists(CleanPath(request.coverPath)))
             ValidateImageHeader(result, CleanPath(request.coverPath));
 
         if (string.IsNullOrWhiteSpace(request.coverPath))
-            result.warnings.Add("沒有選擇曲繪，選歌畫面會使用預設圖片。");
+            result.warnings.Add(Localize.S("沒有選擇曲繪，選歌畫面會使用預設圖片。"));
         return result;
     }
 
@@ -465,7 +836,7 @@ public static class ExternalSongLibrary
 
             ValidationResult generatedValidation = ValidateSource(destination);
             if (!generatedValidation.IsValid)
-                throw new InvalidDataException("生成後的曲目結構未通過驗證：\n" +
+                throw new InvalidDataException(Localize.S("生成後的曲目結構未通過驗證：\n") +
                                                generatedValidation.ToDisplayText());
 
             IndexData index = ReadIndex(null);
@@ -483,16 +854,16 @@ public static class ExternalSongLibrary
             WriteIndex(index);
 
             message = validation.warnings.Count == 0
-                ? "匯入成功，已建立曲目資料夾並更新曲庫。\n儲存位置：" + destination
-                : "匯入成功。\n" + string.Join("\n", validation.warnings) +
-                  "\n儲存位置：" + destination;
+                ? Localize.S("匯入成功，已建立曲目資料夾並更新曲庫。\n儲存位置：") + destination
+                : Localize.S("匯入成功。\n") + string.Join("\n", validation.warnings) +
+                  Localize.S("\n儲存位置：") + destination;
             return true;
         }
         catch (Exception ex)
         {
             if (Directory.Exists(destination)) Directory.Delete(destination, true);
             id = null;
-            message = "匯入失敗：" + ex.Message;
+            message = Localize.S("匯入失敗：") + ex.Message;
             return false;
         }
     }
@@ -503,7 +874,7 @@ public static class ExternalSongLibrary
         string register = FindRegisterPath(sourcePath);
         if (string.IsNullOrEmpty(register))
         {
-            result.errors.Add("找不到 register.json。");
+            result.errors.Add(Localize.S("找不到 register.json。"));
             return result;
         }
 
@@ -511,13 +882,13 @@ public static class ExternalSongLibrary
         {
             JObject root = JObject.Parse(File.ReadAllText(register));
             if (string.IsNullOrWhiteSpace((string)root["displayName"]))
-                result.errors.Add("register.json 缺少 displayName。");
+                result.errors.Add(Localize.S("register.json 缺少 displayName。"));
             if (string.IsNullOrWhiteSpace((string)root["author"]))
-                result.errors.Add("register.json 缺少 author。");
+                result.errors.Add(Localize.S("register.json 缺少 author。"));
             JArray difficulties = root["difficulties"] as JArray;
             if (difficulties == null || difficulties.Count == 0)
             {
-                result.errors.Add("register.json 沒有 difficulties。");
+                result.errors.Add(Localize.S("register.json 沒有 difficulties。"));
                 return result;
             }
 
@@ -527,25 +898,26 @@ public static class ExternalSongLibrary
                 JObject diff = difficulties[i] as JObject;
                 if (diff == null)
                 {
-                    result.errors.Add($"難度 {i + 1} 的格式不正確。");
+                    result.errors.Add(Localize.SF("難度 {0} 的格式不正確。", i + 1));
                     continue;
                 }
-                string label = (string)diff["difficultyName"] ?? $"難度 {i + 1}";
+                string label = (string)diff["difficultyName"]
+                    ?? Localize.SF("難度 {0}", i + 1);
                 string chart = ResolveAsset(folder, (string)diff["chartFileName"], new[] { ".json" });
-                RequireAsset(result, folder, (string)diff["chartFileName"], label, "譜面", new[] { ".json" });
-                RequireAsset(result, folder, (string)diff["audioResourcePath"], label, "歌曲音訊", AudioExtensions);
-                OptionalAsset(result, folder, (string)diff["pianoAudioResourcePath"], label, "鋼琴音訊", AudioExtensions);
-                OptionalAsset(result, folder, (string)diff["coverResourcePath"], label, "曲繪", ImageExtensions);
+                RequireAsset(result, folder, (string)diff["chartFileName"], label, Localize.S("譜面"), new[] { ".json" });
+                RequireAsset(result, folder, (string)diff["audioResourcePath"], label, Localize.S("歌曲音訊"), AudioExtensions);
+                OptionalAsset(result, folder, (string)diff["pianoAudioResourcePath"], label, Localize.S("鋼琴音訊"), AudioExtensions);
+                OptionalAsset(result, folder, (string)diff["coverResourcePath"], label, Localize.S("曲繪"), ImageExtensions);
                 if (!string.IsNullOrEmpty(chart))
                 {
                     try { ValidateChartObject(JObject.Parse(File.ReadAllText(chart)), result); }
-                    catch (Exception ex) { result.errors.Add($"{label} 譜面 JSON 無法解析：{ex.Message}"); }
+                    catch (Exception ex) { result.errors.Add(Localize.SF("{0} 譜面 JSON 無法解析：{1}", label, ex.Message)); }
                 }
             }
         }
         catch (Exception ex)
         {
-            result.errors.Add("register.json 無法解析：" + ex.Message);
+            result.errors.Add(Localize.S("register.json 無法解析：") + ex.Message);
         }
         return result;
     }
@@ -580,31 +952,37 @@ public static class ExternalSongLibrary
                 categories = new List<string> { normalizedCategory }
             });
             WriteIndex(index);
-            message = "匯入成功。";
+            message = Localize.S("匯入成功。");
             return true;
         }
         catch (Exception ex)
         {
             if (Directory.Exists(destination)) Directory.Delete(destination, true);
             id = null;
-            message = "匯入失敗：" + ex.Message;
+            message = Localize.S("匯入失敗：") + ex.Message;
             return false;
         }
     }
 
     public static bool Update(string id, string displayName, string author, string category, out string message)
     {
+        if (IsLinkedId(id))
+        {
+            message = Localize.S("這首是從連結的外部曲庫讀來的。連結只是指向原處，所以不能從這裡"
+                + "修改或刪除 —— 要改請直接改那個曲庫，或先把它匯入本機曲庫。");
+            return false;
+        }
         IndexData index = ReadIndex(null);
         Entry entry = index.songs.Find(item => item != null &&
             string.Equals(item.id, id, StringComparison.OrdinalIgnoreCase));
         if (entry == null)
         {
-            message = "目前選擇的不是可修改的匯入曲目。";
+            message = Localize.S("目前選擇的不是可修改的匯入曲目。");
             return false;
         }
         if (string.IsNullOrWhiteSpace(displayName) || string.IsNullOrWhiteSpace(author))
         {
-            message = "曲子名稱與作者不能空白。";
+            message = Localize.S("曲子名稱與作者不能空白。");
             return false;
         }
 
@@ -618,14 +996,40 @@ public static class ExternalSongLibrary
             entry.category = NormalizeCategory(category);
             entry.categories = new List<string> { entry.category };
             WriteIndex(index);
-            message = "曲目資料已更新。";
+            message = Localize.S("曲目資料已更新。");
             return true;
         }
         catch (Exception ex)
         {
-            message = "修改失敗：" + ex.Message;
+            message = Localize.S("修改失敗：") + ex.Message;
             return false;
         }
+    }
+
+    /// <summary>
+    /// 曲庫裡每一首**玩家匯入的**曲目 id。
+    /// </summary>
+    /// <remarks>
+    /// 連結來的不算。連結只是指向別人的資料夾，那裡的檔案不歸這個曲庫管
+    /// （<see cref="TryGetSongDocument"/> 對連結來的 id 一律拒絕），所以任何
+    /// 「對整個曲庫做一件事」的工具都只能走這份清單。
+    ///
+    /// 同一首可能在索引裡佔好幾個分類，所以要去重。
+    /// </remarks>
+    public static List<string> GetOwnedSongIds()
+    {
+        EnsureCreated();
+        var ids = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IndexData index = ReadIndex(null);
+        foreach (Entry entry in index.songs)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.id)) continue;
+            if (IsLinkedId(entry.id)) continue;
+            if (!seen.Add(entry.id)) continue;
+            ids.Add(entry.id);
+        }
+        return ids;
     }
 
     public static List<DifficultyInfo> GetDifficulties(string id, out string message)
@@ -638,7 +1042,7 @@ public static class ExternalSongLibrary
         JArray difficulties = metadata["difficulties"] as JArray;
         if (difficulties == null)
         {
-            message = "曲目資料沒有 difficulties 陣列。";
+            message = Localize.S("曲目資料沒有 difficulties 陣列。");
             return result;
         }
 
@@ -648,7 +1052,8 @@ public static class ExternalSongLibrary
             result.Add(new DifficultyInfo
             {
                 index = i,
-                difficultyName = ((string)difficulty["difficultyName"] ?? $"難度 {i + 1}").Trim(),
+                difficultyName = ((string)difficulty["difficultyName"]
+                    ?? Localize.SF("難度 {0}", i + 1)).Trim(),
                 difficultyLevel = (int?)difficulty["difficultyLevel"] ?? 1,
                 chartPath = ResolveAsset(folder, (string)difficulty["chartFileName"], new[] { ".json" }),
                 audioPath = ResolveAsset(folder, (string)difficulty["audioResourcePath"], AudioExtensions),
@@ -657,7 +1062,7 @@ public static class ExternalSongLibrary
             });
         }
 
-        message = result.Count > 0 ? "已載入難度資料。" : "此曲目沒有可用的難度。";
+        message = result.Count > 0 ? Localize.S("已載入難度資料。") : Localize.S("此曲目沒有可用的難度。");
         return result;
     }
 
@@ -672,12 +1077,12 @@ public static class ExternalSongLibrary
         JArray difficulties = metadata["difficulties"] as JArray;
         if (difficulties == null || difficulties.Count == 0)
         {
-            message = "曲目至少要先有一個可供繼承音訊的難度。";
+            message = Localize.S("曲目至少要先有一個可供繼承音訊的難度。");
             return false;
         }
         if (HasDifficultyName(difficulties, request.difficultyName, -1))
         {
-            message = "難度名稱已存在，請使用不同名稱。";
+            message = Localize.S("難度名稱已存在，請使用不同名稱。");
             return false;
         }
 
@@ -690,7 +1095,7 @@ public static class ExternalSongLibrary
             string audio = CreateOrInheritAsset(folder, request.audioPath, inherited,
                 "audioResourcePath", "audio", AudioExtensions, createdFiles);
             if (string.IsNullOrEmpty(audio))
-                throw new InvalidDataException("請選擇歌曲音訊，或確認原有難度具備歌曲音訊。");
+                throw new InvalidDataException(Localize.S("請選擇歌曲音訊，或確認原有難度具備歌曲音訊。"));
             string piano = CreateOrInheritAsset(folder, request.pianoAudioPath, inherited,
                 "pianoAudioResourcePath", "piano", AudioExtensions, createdFiles);
             string cover = CreateOrInheritAsset(folder, request.coverPath, inherited,
@@ -708,14 +1113,15 @@ public static class ExternalSongLibrary
             difficulties.Add(difficulty);
 
             WriteAndValidateRegister(registerPath, folder, metadata);
-            message = $"已新增難度：{request.difficultyName.Trim()} Lv. {request.difficultyLevel}";
+            message = Localize.SF("已新增難度：{0} Lv. {1}", request.difficultyName.Trim(),
+                request.difficultyLevel);
             return true;
         }
         catch (Exception ex)
         {
             File.WriteAllText(registerPath, originalRegister);
             DeleteCreatedFiles(createdFiles);
-            message = "新增難度失敗：" + ex.Message;
+            message = Localize.S("新增難度失敗：") + ex.Message;
             return false;
         }
     }
@@ -733,12 +1139,12 @@ public static class ExternalSongLibrary
         if (difficulties == null || difficultyIndex < 0 || difficultyIndex >= difficulties.Count ||
             !(difficulties[difficultyIndex] is JObject difficulty))
         {
-            message = "找不到要修改的難度。";
+            message = Localize.S("找不到要修改的難度。");
             return false;
         }
         if (HasDifficultyName(difficulties, request.difficultyName, difficultyIndex))
         {
-            message = "難度名稱已存在，請使用不同名稱。";
+            message = Localize.S("難度名稱已存在，請使用不同名稱。");
             return false;
         }
 
@@ -763,14 +1169,15 @@ public static class ExternalSongLibrary
 
             WriteAndValidateRegister(registerPath, folder, metadata);
             RemoveUnreferencedOwnedAssets(folder, JObject.Parse(originalRegister), metadata);
-            message = $"已修改難度：{request.difficultyName.Trim()} Lv. {request.difficultyLevel}";
+            message = Localize.SF("已修改難度：{0} Lv. {1}", request.difficultyName.Trim(),
+                request.difficultyLevel);
             return true;
         }
         catch (Exception ex)
         {
             File.WriteAllText(registerPath, originalRegister);
             DeleteCreatedFiles(createdFiles);
-            message = "修改難度失敗：" + ex.Message;
+            message = Localize.S("修改難度失敗：") + ex.Message;
             return false;
         }
     }
@@ -785,16 +1192,16 @@ public static class ExternalSongLibrary
         if (difficulties == null || difficultyIndex < 0 || difficultyIndex >= difficulties.Count ||
             !(difficulties[difficultyIndex] is JObject difficulty))
         {
-            message = "找不到要刪除的難度。";
+            message = Localize.S("找不到要刪除的難度。");
             return false;
         }
         if (difficulties.Count <= 1)
         {
-            message = "曲目至少必須保留一個難度；若不需要此曲目，請使用「刪除曲目」。";
+            message = Localize.S("曲目至少必須保留一個難度；若不需要此曲目，請使用「刪除曲目」。");
             return false;
         }
 
-        string label = (string)difficulty["difficultyName"] ?? $"難度 {difficultyIndex + 1}";
+        string label = (string)difficulty["difficultyName"] ?? Localize.SF("難度 {0}", difficultyIndex + 1);
         string originalRegister = File.ReadAllText(registerPath);
         try
         {
@@ -802,25 +1209,31 @@ public static class ExternalSongLibrary
             difficulties.RemoveAt(difficultyIndex);
             WriteAndValidateRegister(registerPath, folder, metadata);
             RemoveUnreferencedOwnedAssets(folder, before, metadata);
-            message = $"已刪除難度：{label}";
+            message = Localize.SF("已刪除難度：{0}", label);
             return true;
         }
         catch (Exception ex)
         {
             File.WriteAllText(registerPath, originalRegister);
-            message = "刪除難度失敗：" + ex.Message;
+            message = Localize.S("刪除難度失敗：") + ex.Message;
             return false;
         }
     }
 
     public static bool Delete(string id, out string message)
     {
+        if (IsLinkedId(id))
+        {
+            message = Localize.S("這首是從連結的外部曲庫讀來的。連結只是指向原處，所以不能從這裡"
+                + "修改或刪除 —— 要改請直接改那個曲庫，或先把它匯入本機曲庫。");
+            return false;
+        }
         IndexData index = ReadIndex(null);
         int position = index.songs.FindIndex(item => item != null &&
             string.Equals(item.id, id, StringComparison.OrdinalIgnoreCase));
         if (position < 0)
         {
-            message = "目前選擇的不是可刪除的匯入曲目。";
+            message = Localize.S("目前選擇的不是可刪除的匯入曲目。");
             return false;
         }
 
@@ -830,12 +1243,12 @@ public static class ExternalSongLibrary
             if (Directory.Exists(folder)) Directory.Delete(folder, true);
             index.songs.RemoveAt(position);
             WriteIndex(index);
-            message = "曲目已刪除。";
+            message = Localize.S("曲目已刪除。");
             return true;
         }
         catch (Exception ex)
         {
-            message = "刪除失敗：" + ex.Message;
+            message = Localize.S("刪除失敗：") + ex.Message;
             return false;
         }
     }
@@ -853,12 +1266,18 @@ public static class ExternalSongLibrary
         entry = null;
         folder = registerPath = null;
         metadata = null;
+        if (IsLinkedId(id))
+        {
+            message = Localize.S("這首是從連結的外部曲庫讀來的。連結只是指向原處，所以不能從這裡"
+                + "修改或刪除 —— 要改請直接改那個曲庫，或先把它匯入本機曲庫。");
+            return false;
+        }
         IndexData index = ReadIndex(null);
         entry = index.songs.Find(item => item != null &&
             string.Equals(item.id, id, StringComparison.OrdinalIgnoreCase));
         if (entry == null)
         {
-            message = "找不到指定的匯入曲目。";
+            message = Localize.S("找不到指定的匯入曲目。");
             return false;
         }
 
@@ -872,7 +1291,7 @@ public static class ExternalSongLibrary
         }
         catch (Exception ex)
         {
-            message = "讀取曲目資料失敗：" + ex.Message;
+            message = Localize.S("讀取曲目資料失敗：") + ex.Message;
             return false;
         }
     }
@@ -883,24 +1302,24 @@ public static class ExternalSongLibrary
         var result = new ValidationResult();
         if (request == null)
         {
-            message = "沒有可用的難度資料。";
+            message = Localize.S("沒有可用的難度資料。");
             return false;
         }
         if (string.IsNullOrWhiteSpace(request.difficultyName))
-            result.errors.Add("請輸入難度名稱。");
+            result.errors.Add(Localize.S("請輸入難度名稱。"));
         if (request.difficultyLevel < 1 || request.difficultyLevel > 99)
-            result.errors.Add("難度等級必須介於 1 到 99。");
+            result.errors.Add(Localize.S("難度等級必須介於 1 到 99。"));
 
-        ValidateFile(result, request.chartPath, "譜面", new[] { ".json", ".xml" }, requireChart);
-        ValidateFile(result, request.audioPath, "歌曲音訊", AudioExtensions, false);
-        ValidateFile(result, request.pianoAudioPath, "鋼琴音訊", AudioExtensions, false);
-        ValidateFile(result, request.coverPath, "曲繪", ImageExtensions, false);
+        ValidateFile(result, request.chartPath, Localize.S("譜面"), new[] { ".json", ".xml" }, requireChart);
+        ValidateFile(result, request.audioPath, Localize.S("歌曲音訊"), AudioExtensions, false);
+        ValidateFile(result, request.pianoAudioPath, Localize.S("鋼琴音訊"), AudioExtensions, false);
+        ValidateFile(result, request.coverPath, Localize.S("曲繪"), ImageExtensions, false);
 
         string chartPath = CleanPath(request.chartPath);
         if (!string.IsNullOrEmpty(chartPath) && File.Exists(chartPath))
         {
             try { ValidateChartObject(LoadAndNormalizeChart(chartPath), result); }
-            catch (Exception ex) { result.errors.Add("譜面無法解析：" + ex.Message); }
+            catch (Exception ex) { result.errors.Add(Localize.S("譜面無法解析：") + ex.Message); }
         }
         message = result.ToDisplayText();
         return result.IsValid;
@@ -949,7 +1368,7 @@ public static class ExternalSongLibrary
         if (!File.Exists(cleanSource) ||
             !extensions.Any(ext => string.Equals(Path.GetExtension(cleanSource), ext,
                 StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidDataException($"{kind} 檔案不存在或格式不受支援。");
+            throw new InvalidDataException(Localize.SF("{0} 檔案不存在或格式不受支援。", kind));
 
         string assetFolder = Path.Combine(folder, "Assets");
         Directory.CreateDirectory(assetFolder);
@@ -1041,8 +1460,8 @@ public static class ExternalSongLibrary
     private static JObject ConvertXmlChart(string path)
     {
         XDocument document = XDocument.Load(path, LoadOptions.None);
-        XElement root = document.Root ?? throw new InvalidDataException("XML 沒有根節點。");
-        XElement noteData = root.Element("note_data") ?? throw new InvalidDataException("XML 找不到 note_data。");
+        XElement root = document.Root ?? throw new InvalidDataException(Localize.S("XML 沒有根節點。"));
+        XElement noteData = root.Element("note_data") ?? throw new InvalidDataException(Localize.S("XML 找不到 note_data。"));
         double bpm = ReadDouble(root, "header/first_bpm", "header/bpm", "first_bpm", "bpm");
         if (bpm > 10000d) bpm /= 100000d;
         int finish = (int)Math.Round(ReadDouble(root,
@@ -1165,13 +1584,13 @@ public static class ExternalSongLibrary
     {
         double bpm = (double?)chart["first_bpm"] ?? (double?)chart["bpm"] ?? 0d;
         if (bpm > 10000d) bpm /= 100000d;
-        if (bpm <= 0d || bpm > 1000d) result.errors.Add("譜面 BPM 不在合理範圍內。");
+        if (bpm <= 0d || bpm > 1000d) result.errors.Add(Localize.S("譜面 BPM 不在合理範圍內。"));
         int finish = (int?)chart["music_finish_time_msec"] ?? 0;
-        if (finish <= 0) result.errors.Add("譜面缺少有效的 music_finish_time_msec。");
+        if (finish <= 0) result.errors.Add(Localize.S("譜面缺少有效的 music_finish_time_msec。"));
         JArray notes = chart["notes"] as JArray;
         if (notes == null || notes.Count == 0)
         {
-            result.errors.Add("譜面沒有可遊玩的 notes。");
+            result.errors.Add(Localize.S("譜面沒有可遊玩的 notes。"));
             return;
         }
 
@@ -1184,11 +1603,11 @@ public static class ExternalSongLibrary
             int maxLane = (int?)note["endLane"] ?? (int?)note["max_key_index"] ?? minLane;
             if (start < 0 || end < start || minLane < 0 || maxLane < minLane || maxLane > 28) invalid++;
         }
-        if (invalid > 0) result.errors.Add($"譜面有 {invalid} 個音符的時間或鍵位不合法。");
+        if (invalid > 0) result.errors.Add(Localize.SF("譜面有 {0} 個音符的時間或鍵位不合法。", invalid));
 
         JArray beats = chart["beat_timings"] as JArray;
         if (beats == null || beats.Count < 2)
-            result.warnings.Add("譜面沒有完整 beat_timings，變速提示可能無法運作。");
+            result.warnings.Add(Localize.S("譜面沒有完整 beat_timings，變速提示可能無法運作。"));
     }
 
     private static void RewriteAssetPaths(JObject metadata, string songFolder)
@@ -1217,14 +1636,15 @@ public static class ExternalSongLibrary
         string difficulty, string kind, string[] extensions)
     {
         if (string.IsNullOrWhiteSpace(value) || ResolveAsset(folder, value, extensions) == null)
-            result.errors.Add($"{difficulty}：找不到{kind}（{value ?? "未設定"}）。");
+            result.errors.Add(Localize.SF("{0}：找不到{1}（{2}）。", difficulty, kind,
+                value ?? Localize.S("未設定")));
     }
 
     private static void OptionalAsset(ValidationResult result, string folder, string value,
         string difficulty, string kind, string[] extensions)
     {
         if (!string.IsNullOrWhiteSpace(value) && ResolveAsset(folder, value, extensions) == null)
-            result.warnings.Add($"{difficulty}：找不到選填的{kind}（{value}）。");
+            result.warnings.Add(Localize.SF("{0}：找不到選填的{1}（{2}）。", difficulty, kind, value));
     }
 
     private static string ResolveAsset(string folder, string configuredPath, string[] extensions)
@@ -1373,13 +1793,19 @@ public static class ExternalSongLibrary
 
     private static Dictionary<string, List<string>> ReadPortableCategoryMap()
     {
+        return ReadPortableCategoryMap(RootPath);
+    }
+
+    /// <summary>某一個曲庫根目錄的 songlist.json。連結來的曲庫也走這一份。</summary>
+    private static Dictionary<string, List<string>> ReadPortableCategoryMap(string root)
+    {
         var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        string path = Path.Combine(RootPath, "songlist.json");
+        string path = Path.Combine(root, "songlist.json");
         if (!File.Exists(path)) return result;
         try
         {
-            JObject root = JObject.Parse(File.ReadAllText(path));
-            JObject categories = root["categories"] as JObject;
+            JObject document = JObject.Parse(File.ReadAllText(path));
+            JObject categories = document["categories"] as JObject;
             if (categories == null) return result;
             foreach (JProperty categoryProperty in categories.Properties())
             {
@@ -1448,7 +1874,7 @@ public static class ExternalSongLibrary
         }
         catch (Exception ex)
         {
-            warnings?.Add("曲庫索引無法讀取：" + ex.Message);
+            warnings?.Add(Localize.S("曲庫索引無法讀取：") + ex.Message);
             return new IndexData();
         }
     }
@@ -1468,7 +1894,7 @@ public static class ExternalSongLibrary
         string root = Path.GetFullPath(RootPath) + Path.DirectorySeparatorChar;
         string path = Path.GetFullPath(Path.Combine(RootPath, folderName ?? string.Empty));
         if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("曲目資料夾超出玩家曲庫範圍。");
+            throw new InvalidOperationException(Localize.S("曲目資料夾超出玩家曲庫範圍。"));
         return path;
     }
 
@@ -1515,32 +1941,32 @@ public static class ExternalSongLibrary
         string path = CleanPath(value);
         if (string.IsNullOrEmpty(path))
         {
-            if (required) result.errors.Add($"請選擇{label}檔案。");
+            if (required) result.errors.Add(Localize.SF("請選擇{0}檔案。", label));
             return;
         }
         if (!File.Exists(path))
         {
-            result.errors.Add($"{label}檔案不存在。");
+            result.errors.Add(Localize.SF("{0}檔案不存在。", label));
             return;
         }
         if (!extensions.Any(ext => string.Equals(Path.GetExtension(path), ext, StringComparison.OrdinalIgnoreCase)))
-            result.errors.Add($"{label}格式不支援（{Path.GetExtension(path)}）。");
+            result.errors.Add(Localize.SF("{0}格式不支援（{1}）。", label, Path.GetExtension(path)));
     }
 
     private static void ValidateNonEmptyFile(ValidationResult result, string path, string label)
     {
-        if (new FileInfo(path).Length <= 16) result.errors.Add($"{label}檔案是空的或已損壞。");
+        if (new FileInfo(path).Length <= 16) result.errors.Add(Localize.SF("{0}檔案是空的或已損壞。", label));
     }
 
     private static void ValidateImageHeader(ValidationResult result, string path)
     {
-        ValidateNonEmptyFile(result, path, "曲繪");
+        ValidateNonEmptyFile(result, path, Localize.S("曲繪"));
         byte[] header = new byte[8];
         using (FileStream stream = File.OpenRead(path))
             stream.Read(header, 0, header.Length);
         bool png = header[0] == 0x89 && header[1] == 0x50 && header[2] == 0x4E && header[3] == 0x47;
         bool jpeg = header[0] == 0xFF && header[1] == 0xD8;
-        if (!png && !jpeg) result.errors.Add("曲繪內容不是有效的 PNG 或 JPEG。");
+        if (!png && !jpeg) result.errors.Add(Localize.S("曲繪內容不是有效的 PNG 或 JPEG。"));
     }
 
     private static string CleanPath(string value)

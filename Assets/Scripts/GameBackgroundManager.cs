@@ -2,7 +2,6 @@
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
-#pragma warning disable CS0414
 using UnityEngine.UI;
 using TMPro;
 using UnityEngine.Video;
@@ -13,8 +12,6 @@ public class GameBackgroundManager : MonoBehaviour
     public RawImage songImage; // 指定用於放置曲子繪圖的 RawImage 區域 (由外部繪圖工具填入)
     public TMP_Text songTitleText; // 顯示曲名 (TextMeshPro)
     public TMP_Text songAuthorText; // 顯示作者 (TextMeshPro)
-    [Tooltip("Optional: displays current DSP time (ms) and chart music_finish_time_msec as current/finish.")]
-    [SerializeField] private TMP_Text dspProgressText;
     [Header("Video Backdrop")]
     [Tooltip("Optional backdrop RawImage shown behind the video while waiting to start (cover or black).")]
     public RawImage videoBackdrop;
@@ -33,14 +30,39 @@ public class GameBackgroundManager : MonoBehaviour
     private bool _backgroundImageBaseColorCached;
     private bool _backgroundDimApplied;
     private static Texture2D sBlackTexture;
-    [Header("Track Dimmer")]
-    [SerializeField]
-    private float sideMarginPixels = 200f; // 左右預留的黑邊寬度
     [Header("Masking")]
     [SerializeField] private bool maskVideoGraphics = true;
     [SerializeField] private bool maskSongImageGraphic = false;
     [SerializeField] private bool maskSongTextGraphics = false;
     [SerializeField] private bool maskGameplayDifficultyGraphic = false;
+
+    /// <summary>分數那一塊的框，和 <c>JudgmentManager.ConfigureClassicalGameplayHud</c> 裡寫的同一組。</summary>
+    /// <remarks>
+    /// **為什麼抄一份而不是去量分數的 rect。** 量不到 —— 那一組值是
+    /// <c>ConfigureClassicalGameplayHud</c> 設上去的，而它和這裡誰先跑沒有保證。排在
+    /// 它前面的話，量到的是場景裡那個還沒被改過的舊值，排完就被搬走，速度那一塊自然
+    /// 落在無關的地方。
+    ///
+    /// 改這組值的時候 JudgmentManager 那邊要一起改。兩邊會分開的風險，換掉的是一個
+    /// 「看場景載入順序決定對不對」的版面。
+    /// </remarks>
+    private static readonly Vector2 ScoreBoxOffset = new Vector2(-54f, -42f);
+    private static readonly Vector2 ScoreBoxSize = new Vector2(390f, 108f);
+
+    /// <summary>分數的字實際畫出來有多高。</summary>
+    /// <remarks>
+    /// **不是 <see cref="ScoreBoxSize"/>.y。** 那是框的高度（108），而分數那顆是舊版
+    /// <c>Text</c> 開著 <c>VerticalWrapMode.Overflow</c>、靠右上角對齊往下排 —— 字塊
+    /// 會溢出框。兩行 48pt 加一份 (3,-3) 的投影，量出來大約 126。
+    ///
+    /// 拿框高去讓，讓出來的會短 18，速度那一塊就頂在數字的下緣上。這是同一個錯誤的
+    /// 第二種形狀：第一次是只讓了一行的高度，第二次是只讓了框的高度。要讓的一直都是
+    /// **看得到的那一塊**。
+    /// </remarks>
+    private const float ScoreTextHeight = 126f;
+
+    /// <summary>分數字塊底緣到速度框頂緣的空隙。</summary>
+    private const float ScoreToBpmGap = 22f;
 
     [Header("Song Title Marquee")]
     [SerializeField, Min(1f)] private float songTitleMarqueeSpeed = 58f;
@@ -73,6 +95,36 @@ public class GameBackgroundManager : MonoBehaviour
     private int _difficultyThemeLevel = 1;
     private RectTransform _classicalSongInfoPanel;
     private RectTransform _coverFrame;
+    /// <summary>資訊卡收起來了嗎。</summary>
+    /// <remarks>
+    /// **static 加 PlayerPrefs，兩個都要。** 每開一首曲就是一個新的
+    /// <see cref="GameBackgroundManager"/>，所以狀態不能放在實例上 —— 放了的話換一首曲
+    /// 就彈回來。static 活過換曲，PlayerPrefs 活過重開遊戲。
+    /// </remarks>
+    private const string CollapsedKey = "Nostalgia.Gameplay.SongInfoCollapsed";
+    private static int _infoCollapsedCache = -1;
+
+    private static bool InfoCollapsed
+    {
+        get
+        {
+            if (_infoCollapsedCache < 0)
+                _infoCollapsedCache = PlayerPrefs.GetInt(CollapsedKey, 0);
+            return _infoCollapsedCache != 0;
+        }
+        set
+        {
+            _infoCollapsedCache = value ? 1 : 0;
+            PlayerPrefs.SetInt(CollapsedKey, _infoCollapsedCache);
+            PlayerPrefs.Save();
+        }
+    }
+
+    private RectTransform _infoBody;
+    private CollapseArrowGraphic _infoArrow;
+    private DifficultyBadgeGraphic _difficultyBadge;
+    private TextMeshProUGUI _difficultyName;
+    private TextMeshProUGUI _difficultyLevel;
     private Canvas _classicalSongInfoOverlay;
     private RectTransform _songProgressKnob;
     private TextMeshProUGUI _songProgressTime;
@@ -118,8 +170,6 @@ public class GameBackgroundManager : MonoBehaviour
     private double scheduledVideoStartOffsetSec = 0.0;
     // Keep track of any active coroutine waiting for a DSP start time
     private Coroutine videoPlaybackRoutine;
-    // Flag when strict-delay playback should wait for SchedulePlaybackAtDsp before starting
-    private bool awaitingStrictSchedule = false;
     // Cached per-song requested video start offset (seconds) from SongSelectionManager metadata
     private double perSongVideoStartOffsetSec = 0.0;
 
@@ -139,12 +189,13 @@ public class GameBackgroundManager : MonoBehaviour
     private static readonly int ShaderBaseColorId = Shader.PropertyToID("_BaseColor");
     private static readonly int ShaderTintColorId = Shader.PropertyToID("_TintColor");
 
-    // cache for DSP text to avoid redundant TMP updates
+    // 進度字串的快取：秒數沒變就不要重新組字。見 UpdateDspProgress。
     private string _lastDspProgressText = null;
     private long _lastDspProgressSecond = -1;
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("bgManager");
         UpdateDspProgress();
         UpdateSongTitleMarquee();
         UpdateSongAuthorMarquee();
@@ -254,6 +305,9 @@ public class GameBackgroundManager : MonoBehaviour
             _backgroundImageBaseColor = backgroundImage.color;
             _backgroundImageBaseColorCached = true;
         }
+        // 左右上角那一小塊布幕與木條。掛在背景圖旁邊，不是 HUD ——
+        // HUD 畫在所有東西上面，而音符是從畫面頂端掉下來的。
+        GameplayCornerDrape.Attach(backgroundImage);
         // Restore cached editor rects into runtime cache before other Start() calls run
         _songRectTransform = songImage != null ? songImage.GetComponent<RectTransform>() : null;
         if (songImage != null && detachSongImageFromLayouts)
@@ -301,8 +355,11 @@ public class GameBackgroundManager : MonoBehaviour
         Canvas rootCanvas = sourceCanvas != null ? sourceCanvas.rootCanvas : null;
         if (rootCanvas == null) return;
 
+        // **GraphicRaycaster 不能漏。** 這張畫布本來只放字和圖，所以沒人發現少了它；
+        // 現在上面有暫停鍵，而沒有 raycaster 的 Canvas 是按不到的 —— 按鈕本身看起來
+        // 完全正常，只是事件永遠到不了。
         GameObject overlayObject = new GameObject("ClassicalSongInfoOverlay", typeof(RectTransform),
-            typeof(Canvas), typeof(CanvasScaler));
+            typeof(Canvas), typeof(CanvasScaler), typeof(UnityEngine.UI.GraphicRaycaster));
         overlayObject.layer = 5;
         overlayObject.transform.SetParent(transform, false);
         RectTransform overlayRect = overlayObject.GetComponent<RectTransform>();
@@ -321,39 +378,29 @@ public class GameBackgroundManager : MonoBehaviour
         overlayScaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
         overlayScaler.matchWidthOrHeight = 0.5f;
 
-        GameObject panelObject = new GameObject("ClassicalSongInfoPanel", typeof(RectTransform),
-            typeof(CanvasRenderer), typeof(Image), typeof(RectMask2D));
-        panelObject.layer = 5;
-        _classicalSongInfoPanel = panelObject.GetComponent<RectTransform>();
-        _classicalSongInfoPanel.SetParent(overlayObject.transform, false);
-        _classicalSongInfoPanel.anchorMin = new Vector2(0f, 1f);
-        _classicalSongInfoPanel.anchorMax = new Vector2(0f, 1f);
-        _classicalSongInfoPanel.pivot = new Vector2(0f, 1f);
-        // Keep the complete card inside the screen safe area. The former 650 px
-        // card intruded into the track; this is exactly three quarters as wide.
-        _classicalSongInfoPanel.anchoredPosition = new Vector2(40f, -28f);
-        // BPM reaches 228 px from the top; keep only a slim 14 px paper margin.
-        _classicalSongInfoPanel.sizeDelta = new Vector2(487.5f, 242f);
+        // 一張卡。
+        //
+        // **拆成三張試過，比較差。** 三塊紙各自帶框帶影，邊框的總量比內容還多，
+        // 而且卡與卡之間的縫在一個本來就很擠的角落裡只是更磎。一張長卡、內部靠間
+        // 距分區，讀起來安靜得多。
+        //
+        // 版面：左上暫停鍵 → 曲名 → 作者 → 難度牌，右邊一塊封面，底下一條進度。
+        // 右緣守在 552：再寬就侵到軌道上（舊的 650 就是這樣壞的）。
+        _classicalSongInfoPanel = MakeInfoCard(overlayObject.transform, "ClassicalSongInfoPanel",
+            new Vector2(40f, -28f), new Vector2(512f, 264f), true);
 
-        Image panel = panelObject.GetComponent<Image>();
-        panel.sprite = ClassicalBookUITheme.GetPaperTextureSprite();
-        panel.type = Image.Type.Tiled;
-        panel.pixelsPerUnitMultiplier = 0.72f;
-        panel.color = new Color(0.94f, 0.90f, 0.82f, 0.98f);
-        panel.raycastTarget = false;
-        Outline border = panelObject.AddComponent<Outline>();
-        border.effectColor = new Color(0.42f, 0.27f, 0.13f, 0.82f);
-        border.effectDistance = new Vector2(2f, -2f);
-        Shadow shadow = panelObject.AddComponent<Shadow>();
-        shadow.effectColor = new Color(0f, 0f, 0f, 0.62f);
-        shadow.effectDistance = new Vector2(8f, -8f);
+        // 內容包一層：收合就是把這一層關掉，兩顆鍵留在卡上。
+        //
+        // 逐個 SetActive 的話會和底下已經有的很多可見性判斷搶（沒曲繪、沒難度、
+        // HUD 整組隱藏）—— 收合只該管一件事，別人的判斷留在這一層裡面。
+        GameObject bodyObject = new GameObject("Body", typeof(RectTransform));
+        bodyObject.layer = 5;
+        _infoBody = bodyObject.GetComponent<RectTransform>();
+        _infoBody.SetParent(_classicalSongInfoPanel, false);
+        _infoBody.anchorMin = _infoBody.anchorMax = _infoBody.pivot = new Vector2(0f, 1f);
+        _infoBody.anchoredPosition = Vector2.zero;
+        _infoBody.sizeDelta = new Vector2(512f, 264f);
 
-        RectMask2D panelMask = panelObject.GetComponent<RectMask2D>();
-        panelMask.padding = Vector4.zero;
-        panelMask.softness = new Vector2Int(2, 2);
-
-        // 裝飾框是紙卡的**兄弟**而不是子物件：紙卡帶著 RectMask2D，掛進去的東西
-        // 會被裁在紙邊上，而那正好就是紋飾要待的地方。
         _difficultyFrame = DifficultyFrameGraphic.Attach(_classicalSongInfoPanel, 11f);
         ApplyDifficultyTheme(gameplayDifficultyText != null ? gameplayDifficultyText.text : null);
 
@@ -364,8 +411,10 @@ public class GameBackgroundManager : MonoBehaviour
             typeof(CanvasRenderer), typeof(Image));
         frameObject.layer = 5;
         _coverFrame = frameObject.GetComponent<RectTransform>();
-        _coverFrame.SetParent(_classicalSongInfoPanel, false);
-        SetPanelRect(_coverFrame, new Vector2(24f, -22f), new Vector2(CoverFrameLongEdge, CoverFrameLongEdge));
+        // 封面靠右：左邊是要**讀**的（曲名、難度），圖是讓你認出來的，不必先讀。
+        _coverFrame.SetParent(_infoBody, false);
+        SetPanelRect(_coverFrame, new Vector2(322f, -12f),
+            new Vector2(CoverFrameLongEdge, CoverFrameLongEdge));
 
         Image frameFill = frameObject.GetComponent<Image>();
         frameFill.color = new Color(0.985f, 0.972f, 0.90f, 1f);
@@ -391,9 +440,9 @@ public class GameBackgroundManager : MonoBehaviour
 
         if (_songTitleViewport != null)
         {
-            _songTitleViewport.SetParent(_classicalSongInfoPanel, false);
-            SetPanelRect(_songTitleViewport, new Vector2(220f, -22f), new Vector2(243f, 48f));
-            _songTitleOriginalSize = new Vector2(243f, 48f);
+            _songTitleViewport.SetParent(_infoBody, false);
+            SetPanelRect(_songTitleViewport, new Vector2(14f, -66f), new Vector2(300f, 40f));
+            _songTitleOriginalSize = new Vector2(300f, 40f);
             if (_songTitleFrontCanvas != null)
             {
                 Destroy(_songTitleFrontCanvas);
@@ -402,45 +451,91 @@ public class GameBackgroundManager : MonoBehaviour
         }
         if (_songAuthorViewport != null)
         {
-            _songAuthorViewport.SetParent(_classicalSongInfoPanel, false);
-            SetPanelRect(_songAuthorViewport, new Vector2(220f, -79f), new Vector2(243f, 32f));
-            _songAuthorOriginalSize = new Vector2(243f, 32f);
+            _songAuthorViewport.SetParent(_infoBody, false);
+            SetPanelRect(_songAuthorViewport, new Vector2(14f, -108f), new Vector2(300f, 26f));
+            _songAuthorOriginalSize = new Vector2(300f, 26f);
             if (_songAuthorFrontCanvas != null)
             {
                 Destroy(_songAuthorFrontCanvas);
                 _songAuthorFrontCanvas = null;
             }
         }
-        if (_difficultyViewport != null)
-        {
-            _difficultyViewport.SetParent(_classicalSongInfoPanel, false);
-            SetPanelRect(_difficultyViewport, new Vector2(220f, -121f), new Vector2(243f, 32f));
-            if (_difficultyFrontCanvas != null)
-            {
-                Destroy(_difficultyFrontCanvas);
-                _difficultyFrontCanvas = null;
-            }
-        }
+        // 舊的難度文字收起來：它還是唯一的資料來源（ApplyDifficultyTheme 要讀回去
+        // 剖名稱和等級），但畫面上改由難度牌上那兩個白字負責。
+        if (_difficultyViewport != null) _difficultyViewport.gameObject.SetActive(false);
+
+        BuildPauseButton(_classicalSongInfoPanel);
+        BuildCollapseButton(_classicalSongInfoPanel);
+        BuildDifficultyBadge(_infoBody);
 
         EnsureSongProgressBar();
 
-        BpmDisplay bpmDisplay = FindFirstObjectByType<BpmDisplay>();
+        BpmDisplay bpmDisplay = FindAnyObjectByType<BpmDisplay>();
         if (bpmDisplay != null && bpmDisplay.bpmText != null)
         {
             RectTransform bpmRect = bpmDisplay.bpmText.rectTransform;
-            bpmRect.SetParent(overlayObject.transform, false);
-            bpmRect.anchorMin = new Vector2(0f, 0.5f);
-            bpmRect.anchorMax = new Vector2(0f, 0.5f);
-            bpmRect.pivot = new Vector2(0f, 0.5f);
-            bpmRect.anchoredPosition = new Vector2(48f, 0f);
-            bpmRect.sizeDelta = new Vector2(430f, 180f);
+
+            // **速度和拍號貼著分數排。** 它們和分數是同一類東西 —— 一局的讀數，
+            // 不是曲目的身分。原本放在畫面左側中間漂著，既不屬於字卡也不屬於 HUD，
+            // 而那一帶正好是音符落下來的路徑。
+            RectTransform scoreAnchor = null;
+            var judge = FindAnyObjectByType<Judgment.JudgmentManager>();
+            if (judge != null) scoreAnchor = judge.ScoreAnchor;
+
+            if (scoreAnchor != null && scoreAnchor.parent != null)
+            {
+                // **位置整組寫死，不從分數的 rect 推。** 分數那一塊的框在程式裡是
+                // 定值（見 ScoreBoxOffset），但它要等 JudgmentManager 跑過才會是那個
+                // 值 —— 去讀它等於賭執行順序。而且分數那一塊用右上角當 pivot、靠
+                // Overflow 讓字自己溢出框，所以它的 sizeDelta 和看得到的字塊不是同一
+                // 件事，拿去當位移的尺一定會算短。
+                //
+                // 往下讓的是「分數的字實際佔掉多高」，不是框高、更不是一個字級。
+                // 分數是「SCORE」加數字兩行，畫出來約 126 —— 比它自己的框（108）還高，
+                // 因為那顆開著 Overflow。照框讓會短 18，照字級讓會短 78。
+                bpmRect.SetParent(scoreAnchor.parent, false);
+                bpmRect.anchorMin = new Vector2(1f, 1f);
+                bpmRect.anchorMax = new Vector2(1f, 1f);
+                bpmRect.pivot = new Vector2(1f, 1f);
+                bpmRect.sizeDelta = new Vector2(ScoreBoxSize.x, 76f);
+                bpmRect.anchoredPosition = new Vector2(
+                    ScoreBoxOffset.x,
+                    ScoreBoxOffset.y - ScoreTextHeight - ScoreToBpmGap);
+            }
+            else
+            {
+                // 找不到分數就維持舊位置，總比疊在左上角好。
+                bpmRect.SetParent(overlayObject.transform, false);
+                bpmRect.anchorMin = new Vector2(0f, 0.5f);
+                bpmRect.anchorMax = new Vector2(0f, 0.5f);
+                bpmRect.pivot = new Vector2(0f, 0.5f);
+                bpmRect.anchoredPosition = new Vector2(48f, 0f);
+                bpmRect.sizeDelta = new Vector2(430f, 180f);
+            }
             bpmRect.localScale = Vector3.one;
             bpmRect.localRotation = Quaternion.identity;
+            bpmDisplay.ConfigureFloatingPresentation();
+
+            // **一定要排在 ConfigureFloatingPresentation 後面。** 那個函式會把對齊設
+            // 回 MidlineLeft、字級設回 64（自動縮放上限也是 64）—— 排在它前面的話，
+            // 這兩行全部會被蓋掉。
+            if (scoreAnchor != null && scoreAnchor.parent != null)
+            {
+                bpmDisplay.bpmText.alignment = TMPro.TextAlignmentOptions.TopRight;
+                bpmDisplay.bpmText.enableAutoSizing = false;
+                bpmDisplay.bpmText.fontSize = 44f;
+            }
+
+            // 鎖在最後：BpmDisplay.Start 還沒跑的話，它會把框撐回 400×82、對齊設回
+            // MidlineLeft、再掛一支自己的 Canvas，上面排的全部白做。鎖完才清 Canvas，
+            // 順序反過來的話清掉的是還沒被補上的那一個。
+            bpmDisplay.LockPlacement();
             Canvas bpmCanvas = bpmDisplay.bpmText.GetComponent<Canvas>();
             if (bpmCanvas != null) Destroy(bpmCanvas);
-            bpmDisplay.ConfigureFloatingPresentation();
             bpmRect.SetAsLastSibling();
         }
+
+        ApplyInfoCollapsed();
 
         // From this point the cover's canonical rect is panel-local; update the
         // guard cache so legacy authored coordinates cannot pull it back out.
@@ -450,13 +545,14 @@ public class GameBackgroundManager : MonoBehaviour
 
     private void EnsureSongProgressBar()
     {
-        if (_classicalSongInfoPanel == null || _songProgressKnob != null) return;
+        if (_infoBody == null || _songProgressKnob != null) return;
 
         GameObject barObject = new GameObject("SongProgressBar", typeof(RectTransform));
         barObject.layer = 5;
         RectTransform barRect = barObject.GetComponent<RectTransform>();
-        barRect.SetParent(_classicalSongInfoPanel, false);
-        SetPanelRect(barRect, new Vector2(216f, -168f), new Vector2(247f, 48f));
+        barRect.SetParent(_infoBody, false);
+        // 時間在難度牌**底下**：兩個都是「現在這局」的資訊，縱著排才是一組。
+        SetPanelRect(barRect, new Vector2(14f, -208f), new Vector2(298f, 46f));
 
         GameObject timeObject = new GameObject("SongProgressTime", typeof(RectTransform),
             typeof(CanvasRenderer), typeof(TextMeshProUGUI));
@@ -468,6 +564,8 @@ public class GameBackgroundManager : MonoBehaviour
         timeRect.offsetMin = timeRect.offsetMax = Vector2.zero;
         _songProgressTime = timeObject.GetComponent<TextMeshProUGUI>();
         _songProgressTime.text = "00:00 / 00:00";
+        _lastDspProgressText = null;
+        _lastDspProgressSecond = -1;
         _songProgressTime.alignment = TextAlignmentOptions.Center;
         _songProgressTime.fontSize = 17f;
         _songProgressTime.fontStyle = FontStyles.Bold;
@@ -532,10 +630,24 @@ public class GameBackgroundManager : MonoBehaviour
     }
 
     /// <summary>Longest edge of the framed thumbnail, mount included.</summary>
-    private const float CoverFrameLongEdge = 170f;
+    private const float CoverFrameLongEdge = 176f;
 
     /// <summary>Paper mount between the gilt edge and the artwork.</summary>
     private const float CoverMount = 5f;
+
+    /// <summary>曲繪框離卡片上緣多遠。和建立時的 SetPanelRect 同一個值。</summary>
+    private const float CoverFrameTopInset = 12f;
+
+    /// <summary>缺口的左緣。進度條右緣 312、曲繪左緣 322，切在中間。</summary>
+    private const float NotchLeft = 316f;
+
+    /// <summary>曲繪框下緣到裁切口之間要留多少紙。</summary>
+    /// <remarks>
+    /// 和上緣的 <see cref="CoverFrameTopInset"/> 一樣，所以曲繪在那一塊紙裡是上下
+    /// 置中的。第一版把缺口切在曲繪框的下緣上（這個值等於 0），結果是上面有一道
+    /// 內縮、下面直接見底 —— 圖看起來像是被卡在紙的斷口上，而不是被紙托著。
+    /// </remarks>
+    private const float CoverFrameBottomGap = CoverFrameTopInset;
 
     /// <summary>
     /// Reshapes the thumbnail frame to the artwork's own proportions.
@@ -558,6 +670,256 @@ public class GameBackgroundManager : MonoBehaviour
             ? new Vector2(inner, inner / aspect)
             : new Vector2(inner * aspect, inner);
         _coverFrame.sizeDelta = art + new Vector2(CoverMount * 2f, CoverMount * 2f);
+        ApplyCardNotch(_coverFrame.sizeDelta.y);
+    }
+
+    /// <summary>
+    /// 曲繪底下那塊用不到的紙，從卡片上切掉。
+    /// </summary>
+    /// <remarks>
+    /// 缺口的高度 ＝ 卡片高 −（曲繪的上緣位移 ＋ 曲繪框的實際高度）。方的圖只空出
+    /// 76，16:9 的圖空出 149 —— 差一倍，所以這個非跟著算不可，寫死一個值會不是切
+    /// 太少就是切到圖。
+    ///
+    /// 缺口的左緣用 <see cref="NotchLeft"/>：進度條右緣在 312、曲繪左緣在 322，
+    /// 316 落在兩者之間，所以左欄的任何東西都不會被切到。
+    /// </remarks>
+    private void ApplyCardNotch(float coverFrameHeight)
+    {
+        if (_classicalSongInfoPanel == null) return;
+        float cardW = _classicalSongInfoPanel.sizeDelta.x;
+        float cardH = _classicalSongInfoPanel.sizeDelta.y;
+        float used = CoverFrameTopInset + Mathf.Max(0f, coverFrameHeight) + CoverFrameBottomGap;
+        Vector2 notch = new Vector2(
+            Mathf.Max(0f, cardW - NotchLeft),
+            Mathf.Clamp(cardH - used, 0f, cardH));
+
+        var paper = _classicalSongInfoPanel.GetComponent<NotchedRectGraphic>();
+        if (paper != null) paper.SetNotch(notch);
+        Transform rule = _classicalSongInfoPanel.Find("GiltRule");
+        var ruleGraphic = rule != null ? rule.GetComponent<NotchedRectGraphic>() : null;
+        // 金級內縮 6，所以它的缺口也要跟著內縮同樣的量。
+        if (ruleGraphic != null) ruleGraphic.SetNotch(notch - new Vector2(6f, 6f));
+        if (_difficultyFrame != null) _difficultyFrame.SetNotch(notch);
+    }
+
+    /// <summary>
+    /// 一張資訊卡：紙、棕色的外框、落影，再加一道內縮的金級。
+    /// </summary>
+    /// <remarks>
+    /// 金級是內縮 6 的一個空框，不是把外框改成金色：兩條線一棕一金、間隢 6，
+    /// 卡才讀得出是「裱了邊的紙」而不是一個框。只有一條的話，小卡在遠一點看
+    /// 就是一塊色塊。
+    ///
+    /// <paramref name="mask"/> 只有曲名那張要：曲名太長時是跑馬燈，要裁在紙邊上。
+    /// </remarks>
+    /// <summary>
+    /// 卡的左上角：暫停。
+    /// </summary>
+    /// <remarks>
+    /// 放在這裡而不是畫面角落：遊玩中唯一可以按的東西就它，而眼睛已經會往這張
+    /// 卡看（曲名、難度都在上面）。另外掉到畫面角落的話，它就和分數、連擊歸到
+    /// 同一區，而那一區是看的不是按的。
+    /// </remarks>
+    private void BuildPauseButton(RectTransform card)
+    {
+        if (card == null || card.Find("PauseButton") != null) return;
+
+        GameObject buttonObject = new GameObject("PauseButton", typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(UnityEngine.UI.Image), typeof(UnityEngine.UI.Button));
+        buttonObject.layer = 5;
+        RectTransform rect = buttonObject.GetComponent<RectTransform>();
+        rect.SetParent(card, false);
+        SetPanelRect(rect, new Vector2(14f, -12f), new Vector2(46f, 46f));
+
+        // 沒有底板也沒有框：卡上已經有一圈框了，再套一個小框只是兩條線搶同一件事。
+        // 圖本身只是點擊區 —— 完全透明的 Image 拿不到射線，所以留一點點 alpha。
+        UnityEngine.UI.Image plate = buttonObject.GetComponent<UnityEngine.UI.Image>();
+        plate.color = new Color(0f, 0f, 0f, 0.0001f);
+        plate.raycastTarget = true;
+
+        // 兩條竹。畫兩塊而不是放一個「‖」：字形的粗細和間距跟著字型走，
+        // 換一支字型這顆鍵就變了。
+        for (int side = -1; side <= 1; side += 2)
+        {
+            GameObject bar = new GameObject(side < 0 ? "BarLeft" : "BarRight",
+                typeof(RectTransform), typeof(CanvasRenderer), typeof(UnityEngine.UI.Image));
+            bar.layer = 5;
+            RectTransform barRect = bar.GetComponent<RectTransform>();
+            barRect.SetParent(rect, false);
+            barRect.anchorMin = barRect.anchorMax = barRect.pivot = new Vector2(0.5f, 0.5f);
+            barRect.anchoredPosition = new Vector2(side * 5.5f, 0f);
+            barRect.sizeDelta = new Vector2(5f, 20f);
+            UnityEngine.UI.Image barImage = bar.GetComponent<UnityEngine.UI.Image>();
+            // 深色：底下是淡色的紙，淺色的章在上面是看不見的。
+            barImage.color = new Color(0.20f, 0.12f, 0.075f, 1f);
+            barImage.raycastTarget = false;
+        }
+
+        buttonObject.GetComponent<UnityEngine.UI.Button>().onClick.AddListener(() =>
+        {
+            GamePauseManager manager = GamePauseManager.Instance;
+            if (manager == null) manager = FindAnyObjectByType<GamePauseManager>();
+            if (manager != null) manager.ShowPauseOverlay();
+        });
+    }
+
+    /// <summary>
+    /// 暫停鍵旁邊的收合鍵：把卡收成只剩兩顆鍵。
+    /// </summary>
+    /// <remarks>
+    /// 收起來之後箭頭翻成往下 —— 箭頭指的是「按下去會發生的事」，不是目前的狀態。
+    /// </remarks>
+    private void BuildCollapseButton(RectTransform card)
+    {
+        if (card == null || card.Find("CollapseButton") != null) return;
+
+        GameObject buttonObject = new GameObject("CollapseButton", typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(UnityEngine.UI.Image), typeof(UnityEngine.UI.Button));
+        buttonObject.layer = 5;
+        RectTransform rect = buttonObject.GetComponent<RectTransform>();
+        rect.SetParent(card, false);
+        SetPanelRect(rect, new Vector2(62f, -12f), new Vector2(44f, 44f));
+
+        UnityEngine.UI.Image plate = buttonObject.GetComponent<UnityEngine.UI.Image>();
+        plate.color = new Color(0f, 0f, 0f, 0.0001f);
+        plate.raycastTarget = true;
+
+        GameObject arrowObject = new GameObject("Arrow", typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(CollapseArrowGraphic));
+        arrowObject.layer = 5;
+        RectTransform arrowRect = arrowObject.GetComponent<RectTransform>();
+        arrowRect.SetParent(rect, false);
+        arrowRect.anchorMin = Vector2.zero;
+        arrowRect.anchorMax = Vector2.one;
+        arrowRect.offsetMin = Vector2.zero;
+        arrowRect.offsetMax = Vector2.zero;
+        _infoArrow = arrowObject.GetComponent<CollapseArrowGraphic>();
+        _infoArrow.color = new Color(0.20f, 0.12f, 0.075f, 1f);
+        _infoArrow.raycastTarget = false;
+
+        buttonObject.GetComponent<UnityEngine.UI.Button>().onClick.AddListener(() =>
+        {
+            InfoCollapsed = !InfoCollapsed;
+            ApplyInfoCollapsed();
+        });
+    }
+
+    /// <summary>把目前的收合狀態套到卡上。</summary>
+    private void ApplyInfoCollapsed()
+    {
+        bool collapsed = InfoCollapsed;
+        if (_infoBody != null) _infoBody.gameObject.SetActive(!collapsed);
+        if (_classicalSongInfoPanel != null)
+        {
+            // 兩顆鍵在 (14,-12) 和 (62,-12)、各 44 寬，所以收起來只要 120x68。
+            _classicalSongInfoPanel.sizeDelta = collapsed
+                ? new Vector2(120f, 68f) : new Vector2(512f, 264f);
+        }
+        // 裝飾框是卡的**兄弟**，尺寸在 Attach 的那一刻就固定了 —— 卡縮了它不會
+        // 跟，所以收起來之後會留一圈框在原地。兩顆鍵外面再套一圈難度色的框也沒意義，
+        // 直接收掉。
+        if (_difficultyFrame != null) _difficultyFrame.gameObject.SetActive(!collapsed);
+        if (_infoArrow != null) _infoArrow.PointsDown = collapsed;
+    }
+
+    /// <summary>
+    /// 難度牌：整塊都是難度色的漸層，名稱和等級都是白的，等級放大。
+    /// </summary>
+    private void BuildDifficultyBadge(RectTransform card)
+    {
+        if (card == null || _difficultyBadge != null) return;
+
+        GameObject badgeObject = new GameObject("DifficultyBadge", typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(DifficultyBadgeGraphic));
+        badgeObject.layer = 5;
+        RectTransform rect = badgeObject.GetComponent<RectTransform>();
+        rect.SetParent(card, false);
+        SetPanelRect(rect, new Vector2(14f, -142f), new Vector2(176f, 60f));
+        _difficultyBadge = badgeObject.GetComponent<DifficultyBadgeGraphic>();
+        _difficultyBadge.raycastTarget = false;
+
+        _difficultyName = MakeBadgeLabel(rect, "Name", 17f, TextAlignmentOptions.MidlineLeft);
+        SetPanelRect(_difficultyName.rectTransform, new Vector2(14f, -8f), new Vector2(104f, 44f));
+
+        // 等級放大：這張卡上唯一一眼就要讀到的數字。
+        _difficultyLevel = MakeBadgeLabel(rect, "Level", 34f, TextAlignmentOptions.MidlineRight);
+        SetPanelRect(_difficultyLevel.rectTransform, new Vector2(96f, -6f), new Vector2(66f, 48f));
+    }
+
+    private static TextMeshProUGUI MakeBadgeLabel(RectTransform parent, string name,
+        float size, TextAlignmentOptions alignment)
+    {
+        GameObject labelObject = new GameObject(name, typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(TextMeshProUGUI));
+        labelObject.layer = 5;
+        labelObject.GetComponent<RectTransform>().SetParent(parent, false);
+        TextMeshProUGUI label = labelObject.GetComponent<TextMeshProUGUI>();
+        label.fontSize = size;
+        label.fontStyle = FontStyles.Bold;
+        label.alignment = alignment;
+        label.color = Color.white;          // 顏色只由底板負責
+        label.raycastTarget = false;
+        label.textWrappingMode = TextWrappingModes.NoWrap;
+        label.overflowMode = TextOverflowModes.Overflow;
+        return label;
+    }
+
+    private static RectTransform MakeInfoCard(Transform parent, string name,
+        Vector2 position, Vector2 size, bool mask)
+    {
+        GameObject cardObject = new GameObject(name, typeof(RectTransform),
+            typeof(CanvasRenderer));
+        cardObject.layer = 5;
+        RectTransform rect = cardObject.GetComponent<RectTransform>();
+        rect.SetParent(parent, false);
+        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0f, 1f);
+        rect.anchoredPosition = position;
+        rect.sizeDelta = size;
+
+        // 紙面是一個右下角被切掉的 L，不是矩形 —— 右邊那塊紙唯一的作用是撐住曲繪，
+        // 曲繪底下就不需要紙。缺口大小由 ApplyCoverAspect 每次換圖時算。
+        //
+        // 用一份 mesh 而不是兩張 Image 拼：棕框和落影是 Outline／Shadow 從 mesh
+        // 複製出來的，兩張圖會在內部接縫上也描一條線。
+        var paper = cardObject.AddComponent<NotchedRectGraphic>();
+        paper.Configure(ClassicalBookUITheme.GetPaperTextureSprite(), Vector2.zero, 220f);
+        paper.color = new Color(0.94f, 0.90f, 0.82f, 0.98f);
+        paper.raycastTarget = false;
+
+        UnityEngine.UI.Outline border = cardObject.AddComponent<UnityEngine.UI.Outline>();
+        border.effectColor = new Color(0.42f, 0.27f, 0.13f, 0.82f);
+        border.effectDistance = new Vector2(2f, -2f);
+        UnityEngine.UI.Shadow drop = cardObject.AddComponent<UnityEngine.UI.Shadow>();
+        drop.effectColor = new Color(0f, 0f, 0f, 0.58f);
+        drop.effectDistance = new Vector2(6f, -6f);
+
+        GameObject ruleObject = new GameObject("GiltRule", typeof(RectTransform),
+            typeof(CanvasRenderer));
+        ruleObject.layer = 5;
+        RectTransform rule = ruleObject.GetComponent<RectTransform>();
+        rule.SetParent(rect, false);
+        rule.anchorMin = Vector2.zero;
+        rule.anchorMax = Vector2.one;
+        rule.offsetMin = new Vector2(6f, 6f);
+        rule.offsetMax = new Vector2(-6f, -6f);
+        // 金級也要是 L，否則它會橫過缺口、在空的地方畫一條線。
+        // 本體全透明，那圈金是底下 Outline 複製 mesh 做出來的。
+        var ruleImage = ruleObject.AddComponent<NotchedRectGraphic>();
+        ruleImage.Configure(null, Vector2.zero, 0f);
+        ruleImage.color = new Color(0f, 0f, 0f, 0f);       // 只要那圈框
+        ruleImage.raycastTarget = false;
+        UnityEngine.UI.Outline gilt = ruleObject.AddComponent<UnityEngine.UI.Outline>();
+        gilt.effectColor = new Color(0.72f, 0.55f, 0.24f, 0.55f);
+        gilt.effectDistance = new Vector2(1f, -1f);
+
+        if (mask)
+        {
+            UnityEngine.UI.RectMask2D clip = cardObject.AddComponent<UnityEngine.UI.RectMask2D>();
+            clip.padding = Vector4.zero;
+            clip.softness = new Vector2Int(2, 2);
+        }
+        return rect;
     }
 
     private static void SetPanelRect(RectTransform rect, Vector2 position, Vector2 size)
@@ -627,8 +989,19 @@ public class GameBackgroundManager : MonoBehaviour
             _songProgressKnob.anchoredPosition = Vector2.zero;
         }
 
-        string timeDisplay = $"{FormatSongTime(elapsedMs)} / {FormatSongTime(finishMs)}";
-        if (_songProgressTime != null) _songProgressTime.text = timeDisplay;
+        // 顯示的是整秒，所以一秒才會變一次 —— 但這個函式每一幀都跑。沒有這道
+        // 守衛的話，每一幀都會配一個新字串出來丟掉（TMP 的 text setter 自己會比
+        // 對、字一樣就不重建網格，所以看不出來，但那些垃圾是真的）。
+        //
+        // 鍵同時蓋住「現在第幾秒」和「總長第幾秒」：總長會在音訊載進來那一刻從 0
+        // 變成真值，只看現在第幾秒的話，那一下的更新會被吃掉最多一秒。
+        long progressKey = (long)(elapsedMs / 1000.0) * 100000L + (long)(finishMs / 1000.0);
+        if (progressKey != _lastDspProgressSecond || _lastDspProgressText == null)
+        {
+            _lastDspProgressSecond = progressKey;
+            _lastDspProgressText = $"{FormatSongTime(elapsedMs)} / {FormatSongTime(finishMs)}";
+            if (_songProgressTime != null) _songProgressTime.text = _lastDspProgressText;
+        }
     }
 
     private static string FormatSongTime(double milliseconds)
@@ -775,6 +1148,7 @@ public class GameBackgroundManager : MonoBehaviour
 
     private void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("bgManagerLate");
         if (!lockSongImageRectDuringPlay || !_songRectCached || _songRectTransform == null) return;
         if (!SongRectMatchesCache(_songRectTransform, out var diffSummary))
         {
@@ -868,6 +1242,7 @@ public class GameBackgroundManager : MonoBehaviour
                         // hidden with the artwork or an empty mount is left behind.
                         if (_coverFrame != null)
                             _coverFrame.gameObject.SetActive(songImage.texture != null);
+
                     }
                 }
                 catch { }
@@ -988,7 +1363,9 @@ public class GameBackgroundManager : MonoBehaviour
             gameplayDifficultyText.gameObject.SetActive(!string.IsNullOrEmpty(gameplayDifficultyText.text));
             if (_difficultyViewport != null)
             {
-                _difficultyViewport.gameObject.SetActive(
+                // 難度牌接手之後這一個永遠不再開回來。它還是唯一的資料來源
+                // （ApplyDifficultyTheme 要從它的字串剖名稱和等級），只是不再上場。
+                _difficultyViewport.gameObject.SetActive(_difficultyBadge == null &&
                     _gameplayHudPresentationVisible && !string.IsNullOrEmpty(gameplayDifficultyText.text));
             }
             ApplyDifficultyTheme(gameplayDifficultyText.text);
@@ -1028,6 +1405,18 @@ public class GameBackgroundManager : MonoBehaviour
             gameplayDifficultyText.color = new Color(theme.r * 0.68f, theme.g * 0.68f,
                 theme.b * 0.68f, 1f);
         }
+
+        // 難度牌：整塊上色，名稱和等級都是白的。
+        //
+        // 名稱剖不出來的時候留空而不是填 caption：caption 可能是「Lv. 16~8」
+        // 這種還沒選的區間，整串塞進一個 104 寬的框裡只會被截成一堆雜訊。
+        if (_difficultyName != null)
+            _difficultyName.text = string.IsNullOrEmpty(parsedName)
+                ? string.Empty : parsedName.ToUpperInvariant();
+        if (_difficultyLevel != null)
+            _difficultyLevel.text = _difficultyThemeLevel > 0
+                ? _difficultyThemeLevel.ToString() : string.Empty;
+        if (_difficultyBadge != null) _difficultyBadge.Ink = theme;
 
         if (_difficultyFrame != null)
         {
@@ -1627,7 +2016,6 @@ public class GameBackgroundManager : MonoBehaviour
 
             if (strictDelayMode && scheduledDspStart <= 0.0)
             {
-                awaitingStrictSchedule = true;
                 skipPlaybackScheduling = true;
                 try
                 {
@@ -1649,10 +2037,6 @@ public class GameBackgroundManager : MonoBehaviour
                     videoPlaybackRoutine = null;
                 }
                 BuildLogger.Log("GameBackgroundManager: StrictDelayMode pending dsp schedule; awaiting SchedulePlaybackAtDsp before starting video.");
-            }
-            else
-            {
-                awaitingStrictSchedule = false;
             }
 
             // Decide how to apply pre-roll: prefer starting the video earlier so it can show pre-roll frames
@@ -2106,7 +2490,6 @@ public class GameBackgroundManager : MonoBehaviour
         // reset scheduled dsp start
         scheduledDspStart = -1.0;
         scheduledVideoStartOffsetSec = 0.0;
-        awaitingStrictSchedule = false;
         // Clear the background image texture and restore to black so switching songs doesn't show white
         try
         {
@@ -2167,7 +2550,6 @@ public class GameBackgroundManager : MonoBehaviour
     {
         scheduledDspStart = dspStart;
         scheduledVideoStartOffsetSec = videoDelaySec;
-        awaitingStrictSchedule = false;
         BuildLogger.Log($"GameBackgroundManager: SchedulePlaybackAtDsp called, dspStart={dspStart:F3}, videoDelay={videoDelaySec:F3}");
         // if already prepared, start waiting for the desired video start time (dspStart + delay or dspStart - preRoll)
         if (videoPlayer != null && videoPlayer.isPrepared)
@@ -2381,7 +2763,7 @@ public class GameBackgroundManager : MonoBehaviour
 
             // Detailed diagnostics: path, instance id, active state, sibling index
             string path = GetHierarchyPath(img.transform);
-            BuildLogger.Log($"GameBackgroundManager: Target path={path}, instanceId={img.gameObject.GetInstanceID()}, activeInHierarchy={img.gameObject.activeInHierarchy}, siblingIndex={img.transform.GetSiblingIndex()}");
+            BuildLogger.Log($"GameBackgroundManager: Target path={path}, instanceId={img.gameObject.GetEntityId()}, activeInHierarchy={img.gameObject.activeInHierarchy}, siblingIndex={img.transform.GetSiblingIndex()}");
 
             var c = img.canvas;
             if (c != null)
@@ -2390,22 +2772,22 @@ public class GameBackgroundManager : MonoBehaviour
             }
 
             // Print all GameBackgroundManager instances to detect duplicates
-            var allBgManagers = FindObjectsByType<GameBackgroundManager>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            var allBgManagers = FindObjectsByType<GameBackgroundManager>(FindObjectsInactive.Include);
             for (int i = 0; i < allBgManagers.Length; i++)
             {
                 var gm = allBgManagers[i];
-                BuildLogger.Log($"GameBackgroundManager: Scene instance[{i}] -> go={GetHierarchyPath(gm.transform)} instanceId={gm.gameObject.GetInstanceID()} songImageRef={(gm.songImage!=null?gm.songImage.gameObject.GetInstanceID():-1)} backgroundImageRef={(gm.backgroundImage!=null?gm.backgroundImage.gameObject.GetInstanceID():-1)}");
+                BuildLogger.Log($"GameBackgroundManager: Scene instance[{i}] -> go={GetHierarchyPath(gm.transform)} instanceId={gm.gameObject.GetEntityId()} songImageRef={(gm.songImage!=null?gm.songImage.gameObject.GetEntityId():-1)} backgroundImageRef={(gm.backgroundImage!=null?gm.backgroundImage.gameObject.GetEntityId():-1)}");
             }
 
             // Print other RawImage objects that currently have textures (helps find other background-like images)
-            var allRaw = FindObjectsByType<RawImage>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            var allRaw = FindObjectsByType<RawImage>(FindObjectsInactive.Include);
             for (int i = 0; i < allRaw.Length; i++)
             {
                 var r = allRaw[i];
                 if (r == null) continue;
                 if (r.texture != null)
                 {
-                    BuildLogger.Log($"GameBackgroundManager: RawImage[{i}] path={GetHierarchyPath(r.transform)} instanceId={r.gameObject.GetInstanceID()} texName={(r.texture!=null?r.texture.name:"null")} texEqualsAssigned={(r.texture==texture)} activeInHierarchy={r.gameObject.activeInHierarchy} siblingIndex={r.transform.GetSiblingIndex()}");
+                    BuildLogger.Log($"GameBackgroundManager: RawImage[{i}] path={GetHierarchyPath(r.transform)} instanceId={r.gameObject.GetEntityId()} texName={(r.texture!=null?r.texture.name:"null")} texEqualsAssigned={(r.texture==texture)} activeInHierarchy={r.gameObject.activeInHierarchy} siblingIndex={r.transform.GetSiblingIndex()}");
                 }
             }
         }
@@ -2765,7 +3147,8 @@ public class GameBackgroundManager : MonoBehaviour
         {
             bool hasDifficulty = gameplayDifficultyText != null &&
                                  !string.IsNullOrEmpty(gameplayDifficultyText.text);
-            _difficultyViewport.gameObject.SetActive(visible && hasDifficulty);
+            _difficultyViewport.gameObject.SetActive(
+                _difficultyBadge == null && visible && hasDifficulty);
         }
     }
 

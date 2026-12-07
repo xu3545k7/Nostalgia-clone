@@ -1,4 +1,5 @@
-﻿using UnityEngine;
+﻿using System.Collections.Generic;
+using UnityEngine;
 using UnityEngine.UI;
 using TMPro;
 using UIHelpers;
@@ -58,6 +59,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         Session,
         Library,
         General,
+        Performance,
     }
 
     [System.Serializable]
@@ -131,14 +133,25 @@ public partial class SimpleCarouselSettings : MonoBehaviour
 
     /// <summary>「一鍵套用本家」剛按過：那一列的按鈕顯示「已套用」，動到其他設定就收掉。</summary>
     private bool arcadeAppliedShown;
+    /// <summary>分類在設定頁上的順序。</summary>
+    /// <remarks>
+    /// **系統設定排第一，為了語言。** 兩欄排版是「放進目前比較矮的那一欄」，
+    /// 而一開始兩欄都是空的，所以這個陣列的第一項一定落在左欄最上面 ——
+    /// 第一個框、第一列。
+    ///
+    /// 看不懂目前介面語言的人，整頁的字對他來說都是一樣的；他唯一讀得懂的是
+    /// 語言那一列的選項本身（每種語言印自己的名字）。那一列要是埋在最後一個
+    /// 框的第二列，他得先看懂別的字才找得到它 —— 而他正是因為看不懂才要改。
+    /// 代價是音效設定從第一個變成第二個，換一個「改回來的路一定走得通」。
+    /// </remarks>
     private static readonly SettingsCategory[] CategoryOrder =
     {
+        SettingsCategory.System,
         SettingsCategory.Audio,
         SettingsCategory.Judgment,
         SettingsCategory.Visual,
         SettingsCategory.Gameplay,
-        SettingsCategory.SongManagement,
-        SettingsCategory.System
+        SettingsCategory.SongManagement
     };
 
     /// <summary>每個分類底下有哪些子分類，照玩家最常找的順序排。</summary>
@@ -154,7 +167,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             SettingsGroup.Combo, SettingsGroup.Background } },
         { SettingsCategory.Gameplay, new[] { SettingsGroup.Session } },
         { SettingsCategory.SongManagement, new[] { SettingsGroup.Library } },
-        { SettingsCategory.System, new[] { SettingsGroup.General } },
+        { SettingsCategory.System, new[] { SettingsGroup.General, SettingsGroup.Performance } },
     };
 
     private const int InputModeIndex = 0;
@@ -214,6 +227,20 @@ public partial class SimpleCarouselSettings : MonoBehaviour
     private const int TouchAlignmentIndex = 52;
     private const int StrikeCueHeightIndex = 53;
     private const int ApplyArcadeIndex = 54;
+    private const int NoteArcHeightIndex = 55;
+    private const int NoteFallModeIndex = 56;
+    private const int NoteArcLengthIndex = 57;
+    private const int NoteArcCurveIndex = 58;
+    private const int NoteArcSpawnIndex = 59;
+    private const int FrameRateCapIndex = 60;
+    private const int RenderScaleIndex = 61;
+    private const int BloomQualityIndex = 62;
+    private const int PianoVoicesIndex = 63;
+    private const int MistouchCueHeightIndex = 64;
+    private const int LinkLibraryIndex = 65;
+    private const int PianoSpaceIndex = 66;
+    private const int PianoResonanceIndex = 67;
+    private const int DeveloperToolsIndex = 68;
 
     /// <summary>
     /// 只有在判定預設是「自訂」的時候才看得到的那幾項。
@@ -461,7 +488,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         previewNextSongButton.transform.SetAsLastSibling();
         // Full-screen gameplay is the base layer; the rail and chrome sit above it.
         frame.SetAsFirstSibling();
-        ConfigurePreviewSong(false);
+        ConfigurePreviewSong(true);
         gameplayPreview.RefreshNow();
     }
 
@@ -508,6 +535,10 @@ public partial class SimpleCarouselSettings : MonoBehaviour
 
     private void ConfigurePreviewSong(bool resetToCurrent)
     {
+        // 設定裡的預覽要自己出聲，所以練習室那份試聽得先閉嘴。它是練習室自己的
+        // AudioSource、不歸 Conductor 管，沒人停它就會和預覽疊在一起。這裡停而
+        // 不是只在預覽真的開起來時停——預覽開不起來時更不該留著另一首在播。
+        try { PracticeRoomScreen.StopPreviewAudio(); } catch { }
         SongSelectionManager manager = SongSelectionManager.Instance;
         if (manager == null || manager.PreviewSongCount <= 0)
         {
@@ -520,9 +551,28 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             gameplayPreview?.SetPreviewSong(null);
             return;
         }
+        SongSelectionManager.SongOption song = null;
         if (resetToCurrent || settingsPreviewSongIndex < 0 || settingsPreviewSongIndex >= manager.PreviewSongCount)
-            settingsPreviewSongIndex = manager.CurrentSongIndexForPreview;
-        SongSelectionManager.SongOption song = manager.GetSongForSettingsPreview(settingsPreviewSongIndex);
+        {
+            // 依序問三個地方，第一個答得出來的就是「使用者現在看著的那一首」：
+            //   1. 練習室（它的選擇是自己的欄位，和轉盤無關）
+            //   2. 真的載入在遊戲裡的譜面
+            //   3. 選歌轉盤實際停在哪一張
+            SongSelectionManager.SongOption practice =
+                PracticeRoomScreen.CurrentSelectionForPreview();
+            if (practice != null)
+            {
+                song = practice;
+                int index = manager.IndexOfPreviewOption(practice);
+                settingsPreviewSongIndex = index >= 0 ? index : 0;
+            }
+            else
+            {
+                int playing = manager.PlayingSongIndexForPreview();
+                settingsPreviewSongIndex = playing >= 0 ? playing : manager.CurrentSongIndexForPreview;
+            }
+        }
+        if (song == null) song = manager.GetSongForSettingsPreview(settingsPreviewSongIndex);
         gameplayPreview?.SetPreviewSong(song);
         if (gameplayPreviewTitle != null)
         {
@@ -541,8 +591,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
     {
         settings = new SettingData[]
         {
-            new SettingData { title = "Input Mode", value = 0f, min = 0f, max = 2f, step = 1f, unit = "",
-                discreteLabels = new[] { "Keyboard", "MIDI (Legacy)", "MIDI Keyboard" } },
+            new SettingData { title = "Input Mode", value = 0f, min = 0f, max = 3f, step = 1f, unit = "",
+                discreteLabels = new[] { "Keyboard", "MIDI (Legacy)", "MIDI Keyboard", "MIDI (Adaptive)" } },
             new SettingData { title = "Hit Sound Volume", value = 0.3f, min = 0f, max = 1f, step = 0.05f, unit = "%", isPercentage = true },
             new SettingData { title = "Music Volume", value = 0.8f, min = 0f, max = 1f, step = 0.05f, unit = "%", isPercentage = true },
             new SettingData { title = "Piano Volume", value = 0.8f, min = 0f, max = 1f, step = 0.05f, unit = "%", isPercentage = true },
@@ -671,7 +721,67 @@ public partial class SimpleCarouselSettings : MonoBehaviour
                 step = 0.1f, unit = "x" },
             // 一鍵套用本家：判定切類原型，能對應本家的設定一次改好。見
             // SettingsManager.ApplyArcadeSettings。
-            new SettingData { title = "Apply Arcade Settings", isAction = true }
+            new SettingData { title = "Apply Arcade Settings", isAction = true },
+            // 音符落下的拋物線高度。本家的音符是先被往上拋、再落到判定線上
+            // （曲線見 NoteArc）。0 = 直線落下，也就是這個 clone 原本的樣子。
+            new SettingData { title = "Note Arc", value = 0.45f, min = 0f, max = 1f,
+                step = 0.05f, unit = "%", isPercentage = true },
+            // 音符怎麼落下。傾斜＝原本的直線，高度由鏡頭俯角決定；
+            // 拋物線＝本家的做法，先上拋再落到判定線。
+            // 這兩個模式各自用一個滑桿：選傾斜時露出「傾斜角度」，
+            // 選拋物線時那一列換成「拋物線頂點」（見 RefreshNoteFallVisibility）。
+            new SettingData { title = "Note Fall", value = 1f, min = 0f, max = 1f,
+                step = 1f, unit = "",
+                discreteLabels = new[] { "Tilt", "Arc" } },
+            // 弧線的長度（世界單位），也就是拋物線模式的生成距離。用絕對長度
+            // 而不是秒數：秒數會被下落速度放大，調快速度整條跑道就變形。
+            // 音符、拍子線、踏板都照這一個值生成，三邊才會在同一條弧線上。
+            new SettingData { title = "Arc Length", value = 160f, min = 20f, max = 800f,
+                step = 10f, unit = "" },
+            // 用哪一條落下曲線。本家那條不是拋物線（是 cos(π(p²−0.5))），頂點在
+            // 行程 29%、落地很陡；真的二次函數頂點在 56%、落地平一些。
+            new SettingData { title = "Arc Curve", value = 0f, min = 0f, max = 1f,
+                step = 1f, unit = "",
+                discreteLabels = new[] { "Arcade", "Parabola" } },
+            // 音符從離判定線多遠開始生成。曲線本身不動——距離短就是從路線上
+            // 比較靠近判定線的那一點開始，不是把整條曲線壓進來。
+            new SettingData { title = "Spawn Distance", value = 160f, min = 20f, max = 800f,
+                step = 10f, unit = "" },
+            // ── 效能（PerformanceSettings）。預設值依平台不同，實際值由 SettingsManager 回填。
+            new SettingData { title = "Frame Rate", value = 2f, min = 0f, max = 2f,
+                step = 1f, unit = "",
+                discreteLabels = new[] { "30", "60", "Display" } },
+            // 3D 畫面的渲染解析度；UI 永遠是原生解析度，字不會糊。
+            new SettingData { title = "Render Resolution", value = 1f, min = 0.5f, max = 1f,
+                step = 0.05f, unit = "%", isPercentage = true },
+            new SettingData { title = "Bloom", value = 2f, min = 0f, max = 2f,
+                step = 1f, unit = "",
+                discreteLabels = new[] { "Off", "Normal", "High" } },
+            // 同時響的鋼琴聲部上限。不夠時偷最小聲的那個，踏板長的曲子尾音會先少。
+            new SettingData { title = "Piano Voices", value = 3f, min = 0f, max = 3f,
+                step = 1f, unit = "",
+                discreteLabels = new[] { "32", "64", "128", "All" } },
+            // 誤觸那條紅帶子有多長。**和按鍵提示分成兩列**：兩條回答的是不同的
+            // 問題（「收到了嗎」和「按錯了」），所以其中一條調到剛好，完全不代表
+            // 另一條也剛好。0 = 不顯示那條帶子；判定線上的紅光暈不受這一列影響。
+            new SettingData { title = "Mistouch Cue Height", value = 1f, min = 0f, max = 3f,
+                step = 0.1f, unit = "x" },
+            // 連結一個放在別處的曲庫。**不複製檔案**，所以它不是「匯入」的另一種寫法：
+            // 曲子留在原處，只有路徑被記下來（見 ExternalSongLibrary 的連結那一段）。
+            new SettingData { title = "Link External Library", isAction = true },
+            // 鋼琴的空間感：鍵道展開的寬度加上一條共用的房間 bus。取樣是單聲道
+            // 又完全乾的，所以 0 聽起來是「所有音都從同一個點發出來、而且不在任何
+            // 房間裡」。見 PianoVoiceManager 的 PanFor / EnsureRoomBus。
+            new SettingData { title = "Piano Space", value = 0.6f, min = 0f, max = 1f,
+                step = 0.05f, unit = "%", isPercentage = true },
+            // 踏板踩著時，敲一顆音會把對得上泛音的其他弦也帶起來。0 ＝ 每顆音
+            // 都是一段各自獨立的錄音，彼此之間什麼都沒發生。
+            new SettingData { title = "String Resonance", value = 0.5f, min = 0f, max = 1f,
+                step = 0.05f, unit = "%", isPercentage = true },
+            // 直接對譜面檔案動刀的那幾支工具（現在只有長條尾端處理）。擺在曲庫管理裡面
+            // 而不是另開一個分類：它要動的是「哪一首的哪一個難度」，而那件事只有在曲庫
+            // 管理這一層才講得清楚。
+            new SettingData { title = "Developer Tools", isAction = true }
         };
 
         groupMembers.Clear();
@@ -685,8 +795,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         SetGroup(SettingsCategory.Audio, SettingsGroup.Volume,
             MusicVolumeIndex, PianoVolumeIndex, HitSoundVolumeIndex, NormalizeLoudnessIndex);
         SetGroup(SettingsCategory.Audio, SettingsGroup.Piano,
-            PianoSoundModeIndex, PianoDynamicExpansionIndex, TouchAlignmentIndex,
-            PianoPerformanceSpreadIndex);
+            PianoSoundModeIndex, PianoSpaceIndex, PianoResonanceIndex,
+            PianoDynamicExpansionIndex, TouchAlignmentIndex, PianoPerformanceSpreadIndex);
         SetGroup(SettingsCategory.Audio, SettingsGroup.Pedal,
             PianoPedalSourceIndex, PianoAutoPedalIndex);
         SetGroup(SettingsCategory.Audio, SettingsGroup.Sync,
@@ -703,8 +813,13 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             KeyChatterGuardIndex);
 
         // 顯示 ------------------------------------------------------------
+        // 落下方式和它的那一個數值擺在一起，而且緊接著彼此：選傾斜時第二列是
+        // 「傾斜角度」，選拋物線時同一個位置換成「拋物線頂點」，看起來就是
+        // 那一列改了意思（實際上是兩列輪流露出，見 RefreshNoteFallVisibility）。
         SetGroup(SettingsCategory.Visual, SettingsGroup.Track,
-            CameraRotXIndex, VisualLayoutModeIndex, TrackMarbleThemeIndex,
+            NoteFallModeIndex, CameraRotXIndex, NoteArcHeightIndex, NoteArcLengthIndex,
+            NoteArcSpawnIndex, NoteArcCurveIndex,
+            VisualLayoutModeIndex, TrackMarbleThemeIndex,
             TrackGuideLineOpacityIndex, TrackGlassIndex, TrackGlassFloorIndex,
             KeyboardScreenBottomIndex);
         SetGroup(SettingsCategory.Visual, SettingsGroup.Notes,
@@ -712,7 +827,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             ShowPedalCuesIndex, ShowCentreCueIndex);
         SetGroup(SettingsCategory.Visual, SettingsGroup.JudgmentLine,
             JudgmentLineHeightIndex, JudgmentMeshHeightIndex, JudgePopupHeightIndex,
-            TimingSensitiveVisualsIndex, StrikeCueHeightIndex);
+            TimingSensitiveVisualsIndex, StrikeCueHeightIndex, MistouchCueHeightIndex);
         SetGroup(SettingsCategory.Visual, SettingsGroup.Combo,
             ComboDisplayIndex, ComboFontSizeIndex, TrackComboHeightIndex);
         SetGroup(SettingsCategory.Visual, SettingsGroup.Background,
@@ -722,9 +837,15 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         SetGroup(SettingsCategory.Gameplay, SettingsGroup.Session,
             StartDelayIndex, DebugModeIndex);
         SetGroup(SettingsCategory.SongManagement, SettingsGroup.Library,
-            AddSongsIndex, EditSongsIndex, DeleteSongsIndex, CreateSongCategoryIndex);
+            AddSongsIndex, EditSongsIndex, DeleteSongsIndex, CreateSongCategoryIndex,
+            LinkLibraryIndex, DeveloperToolsIndex);
+        // 語言擺在輸入模式前面：這裡的參數順序就是列的順序，而語言是
+        // 整頁唯一一列「看不懂介面的人也讀得懂」的東西（選項印的是各語言
+        // 自己的名字），所以它要是第一列。
         SetGroup(SettingsCategory.System, SettingsGroup.General,
-            InputModeIndex, LanguageIndex);
+            LanguageIndex, InputModeIndex);
+        SetGroup(SettingsCategory.System, SettingsGroup.Performance,
+            FrameRateCapIndex, RenderScaleIndex, BloomQualityIndex, PianoVoicesIndex);
 
         LoadFromSettingsManager();
     }
@@ -787,9 +908,24 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         return false;
     }
 
-    public void ShowSettings()
+    /// <summary>用滑鼠按那顆鈕打開設定：照原本的版面。</summary>
+    public void ShowSettings() => ShowSettings(false);
+
+    /// <summary>
+    /// 用琴鍵（長按最高鍵）打開設定：進到某一類之後用轉盤版面。
+    /// </summary>
+    /// <remarks>
+    /// 分的是**怎麼打開的**，不是輸入模式。琴接著的人也可能只是用滑鼠按了那顆鈕，
+    /// 那一刻他的手在滑鼠上，轉盤對他只是個比較難點的版面。見
+    /// <c>SimpleCarouselSettings.Reel.cs</c>。
+    /// </remarks>
+    public void ShowSettingsFromKeys() => ShowSettings(true);
+
+    private void ShowSettings(bool fromKeys)
     {
         if (settingsPanel == null) return;
+        openedFromKeys = fromKeys;
+        UiSfx.Open();
 
         // Apply saved camera values before the preview camera's first frame.
         // GameplayRoot OnEnable may restore authored transforms, so apply
@@ -806,11 +942,13 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         SettingsManager.Instance?.ApplySettings();
         ConfigurePreviewSong(true);
 
-        // 每次打開都從設定頁開始，而且捲回最上面。上次停在預覽的話，一打開就
-        // 會有一首歌開始播，而玩家這一次也許只是來換語言的。
+        // 每次打開都從設定頁、從大項清單開始，而且捲回最上面。上次停在預覽的話，
+        // 一打開就會有一首歌開始播，而玩家這一次也許只是來換語言的；上次停在某
+        // 一類裡面的話，他會看到一份細部參數而不是「這裡有哪幾類」。
         ResetListScroll(pageList);
         ResetListScroll(railList);
         SetScreenMode(ScreenMode.Page);
+        SetOpenCategory(null);
 
         if (hideSelectionPanelWhenOpen && SongSelectionManager.Instance != null)
         {
@@ -822,6 +960,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
     {
         if (settingsPanel != null)
         {
+            UiSfx.Close();
             settingsPanel.SetActive(false);
 
             if (hideSelectionPanelWhenOpen && SongSelectionManager.Instance != null)
@@ -839,6 +978,66 @@ public partial class SimpleCarouselSettings : MonoBehaviour
     /// 某個值剛好和某個預設一樣就被認定成那個預設。預設是一個選擇，不是一組值
     /// 的比對結果。
     /// </remarks>
+    /// <summary>
+    /// 落下模式決定「傾斜角度」和「拋物線頂點」哪一個露出來。
+    ///
+    /// 兩者是同一件事的兩種講法——音符的高度從哪裡來——所以同時擺出來只會讓人
+    /// 以為可以一起用。選了哪個模式就只留哪一個。
+    /// </summary>
+    /// <summary>
+    /// 自己踩踏板的時候，踏板特效不給關。
+    /// </summary>
+    /// <remarks>
+    /// **關掉踏板特效等於把踏板的譜面拿掉。** 落下的踏板音符、踩下／放開的框、
+    /// 判定線上的光牆，全部由同一個開關控制。自動踩的時候它們只是裝飾，關不關都
+    /// 不影響演奏；自己踩的時候它們是**唯一**告訴你什麼時候踩、什麼時候放的東西，
+    /// 關掉就是閉著眼睛踩。
+    ///
+    /// **做法是鎖住，不是隱藏那一列。** 這個介面有 <c>isHidden</c>，用它比較省事，
+    /// 但玩家只會發現開關不見了而不知道為什麼 —— 而「為什麼」正是這條規則唯一需要
+    /// 傳達的東西。標題帶一句理由，切回自動就解鎖。
+    ///
+    /// 鎖住時順手把值推回開啟：玩家可能是先關掉特效、之後才改成自己踩的。
+    /// </remarks>
+    private void RefreshPedalEffectLock()
+    {
+        if (settings == null || settings.Length <= ShowPedalCuesIndex) return;
+        SettingsManager manager = SettingsManager.Instance;
+        bool locked = manager != null &&
+            manager.CurrentPianoPedalSource == PianoPedalSource.Player;
+
+        if (locked)
+        {
+            settings[ShowPedalCuesIndex].value = 1f;
+            if (manager != null && !manager.ShowPedalCues) manager.SetShowPedalCues(true);
+        }
+
+        bool zh = IsChinese;
+        bool simplified = CurrentLanguage == AppLanguage.SimplifiedChinese;
+        string name = simplified ? "踏板特效" : zh ? "踏板特效" : "Pedal Effects";
+        name = LocalizedSetting(name);
+        settings[ShowPedalCuesIndex].title = !locked ? name
+            : simplified ? name + "（自己踩时固定开启）"
+            : zh ? name + LocalizedSetting("（自己踩時固定開啟）")
+            : name + " (on while you pedal)";
+    }
+
+    private void RefreshNoteFallVisibility()
+    {
+        if (settings == null || settings.Length <= NoteFallModeIndex) return;
+        bool arc = Mathf.RoundToInt(settings[NoteFallModeIndex].value) == 1;
+        if (NoteArcHeightIndex < settings.Length && settings[NoteArcHeightIndex] != null)
+            settings[NoteArcHeightIndex].isHidden = !arc;
+        if (NoteArcLengthIndex < settings.Length && settings[NoteArcLengthIndex] != null)
+            settings[NoteArcLengthIndex].isHidden = !arc;
+        if (NoteArcCurveIndex < settings.Length && settings[NoteArcCurveIndex] != null)
+            settings[NoteArcCurveIndex].isHidden = !arc;
+        if (NoteArcSpawnIndex < settings.Length && settings[NoteArcSpawnIndex] != null)
+            settings[NoteArcSpawnIndex].isHidden = !arc;
+        if (CameraRotXIndex < settings.Length && settings[CameraRotXIndex] != null)
+            settings[CameraRotXIndex].isHidden = arc;
+    }
+
     private void RefreshJudgmentDetailVisibility()
     {
         if (settings == null || settings.Length <= JudgmentPresetIndex) return;
@@ -907,8 +1106,9 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         {
             // 按下之後給一句確認，不然一個沒有數值的列按了看起來像沒反應。
             if (arcadeAppliedShown && ReferenceEquals(setting, settings[ApplyArcadeIndex]))
-                return CurrentLanguage == AppLanguage.SimplifiedChinese ? "已套用"
-                    : IsChinese ? "已套用" : "Applied";
+                return LocalizedSetting(
+                    CurrentLanguage == AppLanguage.SimplifiedChinese ? "已套用"
+                    : IsChinese ? "已套用" : "Applied");
             return "";
         }
         if (setting.discreteLabels != null && setting.discreteLabels.Length > 0)
@@ -930,7 +1130,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         SettingsManager manager = SettingsManager.Instance;
         if (manager == null || settings == null) return;
 
-        settings[InputModeIndex].value = Mathf.Clamp((int)manager.InputMode, 0, 2);
+        settings[InputModeIndex].value = Mathf.Clamp((int)manager.InputMode, 0, 3);
         settings[HitSoundVolumeIndex].value = manager.HitSoundVolume;
         settings[MusicVolumeIndex].value = manager.MusicVolume;
         settings[PianoVolumeIndex].value = manager.PianoVolume;
@@ -944,6 +1144,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         settings[MusicPlaybackOffsetIndex].value = manager.MusicPlaybackOffsetMs;
         settings[PianoPreviewIndex].value = manager.EnablePianoPreview ? 1f : 0f;
         settings[PianoSoundModeIndex].value = (int)manager.CurrentPianoSoundMode;
+        settings[PianoSpaceIndex].value = manager.PianoSpace;
+        settings[PianoResonanceIndex].value = manager.PianoResonance;
         settings[PianoPedalSourceIndex].value = (int)manager.CurrentPianoPedalSource;
         settings[PianoAutoPedalIndex].value = (int)manager.CurrentPianoAutoPedal;
         settings[ChordSpreadIndex].value = manager.SpatialStopWindowMs;
@@ -959,7 +1161,19 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         settings[JudgmentPresetIndex].value = (int)manager.CurrentJudgmentPreset;
         settings[TouchAlignmentIndex].value = manager.TouchAlignment;
         settings[StrikeCueHeightIndex].value = manager.StrikeCueHeight;
+        settings[MistouchCueHeightIndex].value = manager.MistouchCueHeight;
+        settings[NoteArcHeightIndex].value = manager.NoteArcHeight;
+        settings[NoteFallModeIndex].value = manager.NoteFallMode;
+        settings[NoteArcLengthIndex].value = manager.ArcTravelWorldUnits();
+        settings[NoteArcCurveIndex].value = manager.NoteArcCurve;
+        settings[NoteArcSpawnIndex].value = manager.ArcSpawnWorldUnits();
+        settings[FrameRateCapIndex].value = manager.FrameRateCap;
+        settings[RenderScaleIndex].value = manager.RenderScale;
+        settings[BloomQualityIndex].value = manager.BloomQuality;
+        settings[PianoVoicesIndex].value = manager.PianoVoiceOption;
+        RefreshNoteFallVisibility();
         RefreshJudgmentDetailVisibility();
+        RefreshPedalEffectLock();
         settings[TrackVideoDimmerIndex].value = manager.TrackVideoDimmer;
         settings[VisualLayoutModeIndex].value = manager.CurrentVisualLayoutMode == VisualLayoutMode.Piano88 ? 1f : 0f;
         settings[NoteVisualHeightIndex].value = manager.NoteVisualHeight;
@@ -977,9 +1191,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         settings[JudgmentMeshHeightIndex].value = manager.JudgmentMeshHeight;
         settings[TimingSensitiveVisualsIndex].value = manager.TimingSensitiveJudgmentVisuals ? 1f : 0f;
         settings[KeyboardScreenBottomIndex].value = manager.AutoAlignKeyboardToScreenBottom ? 1f : 0f;
-        settings[LanguageIndex].value = manager.CurrentLanguage == AppLanguage.SimplifiedChinese
-            ? 1f
-            : manager.CurrentLanguage == AppLanguage.English ? 2f : 0f;
+        settings[LanguageIndex].value = LanguageSlot(manager.CurrentLanguage);
         settings[ComboDisplayIndex].value = (float)manager.CurrentComboDisplayPosition;
         settings[ComboFontSizeIndex].value = manager.ComboFontSize;
         settings[TrackComboHeightIndex].value = manager.TrackComboScreenHeight;
@@ -999,9 +1211,17 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         switch (currentIndex)
         {
             case InputModeIndex:
-                manager.SetInputMode((InputModeType)Mathf.Clamp(
-                    Mathf.RoundToInt(settings[InputModeIndex].value), 0, 2));
+            {
+                var mode = (InputModeType)Mathf.Clamp(
+                    Mathf.RoundToInt(settings[InputModeIndex].value), 0, 3);
+                bool enteringAdaptive = mode == InputModeType.MidiAdaptive &&
+                    manager.InputMode != mode;
+                manager.SetInputMode(mode);
+                // 切到「自適應」就直接打開刷鍵畫面：這個模式唯一要玩家做的事就是
+                // 刷一遍鍵。換了一把琴，切走再切回來就能重刷。
+                if (enteringAdaptive) MidiSweepCalibrationOverlay.Open();
                 break;
+            }
             case HitSoundVolumeIndex:
                 manager.SetHitSoundVolume(settings[HitSoundVolumeIndex].value);
                 break;
@@ -1047,6 +1267,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
                 manager.SetPianoPedalSource(settings[PianoPedalSourceIndex].value >= 0.5f
                     ? PianoPedalSource.Player
                     : PianoPedalSource.Chart);
+                // 改成自己踩就把特效鎖回開啟；改回自動就解鎖。
+                RefreshPedalEffectLock();
                 break;
             case PianoAutoPedalIndex:
                 manager.SetPianoAutoPedal((PianoAutoPedal)Mathf.Clamp(
@@ -1077,10 +1299,22 @@ public partial class SimpleCarouselSettings : MonoBehaviour
                 manager.SetHoldMagicCircleEnabled(settings[HoldMagicCircleIndex].value >= 0.5f);
                 break;
             case ShowPedalCuesIndex:
-                manager.SetShowPedalCues(settings[ShowPedalCuesIndex].value >= 0.5f);
+            {
+                // 自己踩的時候只進不出：撥到關也會被推回開。
+                bool pedalLocked = manager.CurrentPianoPedalSource == PianoPedalSource.Player;
+                bool show = pedalLocked || settings[ShowPedalCuesIndex].value >= 0.5f;
+                settings[ShowPedalCuesIndex].value = show ? 1f : 0f;
+                manager.SetShowPedalCues(show);
                 break;
+            }
             case ShowCentreCueIndex:
                 manager.SetShowCentreCue(settings[ShowCentreCueIndex].value >= 0.5f);
+                break;
+            case PianoSpaceIndex:
+                manager.SetPianoSpace(settings[PianoSpaceIndex].value);
+                break;
+            case PianoResonanceIndex:
+                manager.SetPianoResonance(settings[PianoResonanceIndex].value);
                 break;
             case NormalizeLoudnessIndex:
                 manager.SetNormalizeMusicLoudness(
@@ -1091,6 +1325,37 @@ public partial class SimpleCarouselSettings : MonoBehaviour
                 break;
             case StrikeCueHeightIndex:
                 manager.SetStrikeCueHeight(settings[StrikeCueHeightIndex].value);
+                break;
+            case MistouchCueHeightIndex:
+                manager.SetMistouchCueHeight(settings[MistouchCueHeightIndex].value);
+                break;
+            case NoteArcHeightIndex:
+                manager.SetNoteArcHeight(settings[NoteArcHeightIndex].value);
+                break;
+            case NoteArcLengthIndex:
+                manager.SetNoteArcLength(settings[NoteArcLengthIndex].value);
+                break;
+            case NoteArcCurveIndex:
+                manager.SetNoteArcCurve(Mathf.RoundToInt(settings[NoteArcCurveIndex].value));
+                break;
+            case NoteArcSpawnIndex:
+                manager.SetNoteArcSpawn(settings[NoteArcSpawnIndex].value);
+                break;
+            case NoteFallModeIndex:
+                manager.SetNoteFallMode(Mathf.RoundToInt(settings[NoteFallModeIndex].value));
+                RefreshNoteFallVisibility();
+                break;
+            case FrameRateCapIndex:
+                manager.SetFrameRateCap(Mathf.RoundToInt(settings[FrameRateCapIndex].value));
+                break;
+            case RenderScaleIndex:
+                manager.SetRenderScale(settings[RenderScaleIndex].value);
+                break;
+            case BloomQualityIndex:
+                manager.SetBloomQuality(Mathf.RoundToInt(settings[BloomQualityIndex].value));
+                break;
+            case PianoVoicesIndex:
+                manager.SetPianoVoiceOption(Mathf.RoundToInt(settings[PianoVoicesIndex].value));
                 break;
             case JudgmentPresetIndex:
                 manager.SetJudgmentPreset((JudgmentPreset)Mathf.Clamp(
@@ -1159,13 +1424,7 @@ public partial class SimpleCarouselSettings : MonoBehaviour
                     settings[KeyboardScreenBottomIndex].value >= 0.5f);
                 break;
             case LanguageIndex:
-                int selectedLanguage = Mathf.Clamp(
-                    Mathf.RoundToInt(settings[LanguageIndex].value), 0, 2);
-                manager.SetLanguage(selectedLanguage == 1
-                    ? AppLanguage.SimplifiedChinese
-                    : selectedLanguage == 2
-                        ? AppLanguage.English
-                        : AppLanguage.TraditionalChinese);
+                manager.SetLanguage(LanguageAt(Mathf.RoundToInt(settings[LanguageIndex].value)));
                 break;
             case ComboDisplayIndex:
                 manager.SetComboDisplayPosition((ComboDisplayPosition)Mathf.Clamp(
@@ -1185,12 +1444,67 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         gameplayPreview?.RefreshNow();
     }
 
+    /// <summary>選單上的順序。這個順序只是顯示用的，和存進設定檔的列舉值無關。</summary>
+    private static readonly AppLanguage[] LanguageOrder =
+    {
+        AppLanguage.TraditionalChinese,
+        AppLanguage.SimplifiedChinese,
+        AppLanguage.English,
+        AppLanguage.Japanese,
+        AppLanguage.Korean,
+    };
+
+    private static AppLanguage LanguageAt(int slot) =>
+        LanguageOrder[Mathf.Clamp(slot, 0, LanguageOrder.Length - 1)];
+
+    private static float LanguageSlot(AppLanguage language)
+    {
+        for (int i = 0; i < LanguageOrder.Length; i++)
+            if (LanguageOrder[i] == language) return i;
+        return 0f;
+    }
+
     private AppLanguage CurrentLanguage => SettingsManager.Instance != null
         ? SettingsManager.Instance.CurrentLanguage
         : AppLanguage.TraditionalChinese;
+    /// <summary>
+    /// 日／韓：把三元式算出來的**繁體**換成譯文（<c>IsChinese</c> 對日韓也是 true，
+    /// 所以它們拿到的就是繁體，而繁體正是譯文檔的鍵）。其他語言原樣回傳。
+    /// </summary>
+    /// <remarks>
+    /// 設定畫面專用：先查「設定|繁體」。「關閉」在這裡是 Off 不是 Close，
+    /// 「一般」在這裡是 General 不是難度 Normal。
+    ///
+    /// 查不到就留著繁體。這一段拿不到英文原字（三元式已經塌成一個字串了），
+    /// 而留繁體至少還看得到是哪一項；新加的設定忘了翻，Editor 會叫。
+    /// </remarks>
+    private static string LocalizedSetting(string traditional)
+    {
+        if (string.IsNullOrEmpty(traditional)) return traditional;
+        string found = Localize.Translate("設定", traditional);
+#if UNITY_EDITOR
+        if (found == null && Localize.UsesTable(Localize.Current) &&
+            warnedMissing.Add(traditional))
+            Debug.LogWarning($"[SimpleCarouselSettings] {Localize.CodeOf(Localize.Current)}" +
+                             $".json 缺這一條設定字串：\"{traditional}\"");
+#endif
+        return found ?? traditional;
+    }
+
+    /// <summary>和別的畫面共用的字（視窗按鈕），不加「設定|」前綴。</summary>
+    private static string LocalizedShared(string traditional) =>
+        Localize.Translate(traditional) ?? traditional;
+
+#if UNITY_EDITOR
+    private static readonly HashSet<string> warnedMissing = new HashSet<string>();
+#endif
+
     private bool IsChinese => CurrentLanguage != AppLanguage.English;
 
-    private string GetCategoryName(SettingsCategory category)
+    private string GetCategoryName(SettingsCategory category) =>
+        LocalizedSetting(CategoryNameSource(category));
+
+    private string CategoryNameSource(SettingsCategory category)
     {
         bool simplified = CurrentLanguage == AppLanguage.SimplifiedChinese;
         switch (category)
@@ -1218,7 +1532,10 @@ public partial class SimpleCarouselSettings : MonoBehaviour
     /// 回饋的垂直位置」。名字要能被搜尋 —— 即使這裡沒有搜尋框，玩家的眼睛也是在
     /// 搜尋。
     /// </remarks>
-    private string GetGroupName(SettingsGroup group)
+    private string GetGroupName(SettingsGroup group) =>
+        LocalizedSetting(GroupNameSource(group));
+
+    private string GroupNameSource(SettingsGroup group)
     {
         bool simplified = CurrentLanguage == AppLanguage.SimplifiedChinese;
         bool zh = IsChinese;
@@ -1252,6 +1569,8 @@ public partial class SimpleCarouselSettings : MonoBehaviour
                 return simplified ? "曲目管理" : zh ? "曲目管理" : "Library";
             case SettingsGroup.Session:
                 return simplified ? "开始" : zh ? "開始" : "Session";
+            case SettingsGroup.Performance:
+                return simplified ? "效能" : zh ? "效能" : "Performance";
             default:
                 return simplified ? "一般" : zh ? "一般" : "General";
         }
@@ -1336,11 +1655,24 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             ? "创建分类"
             : IsChinese ? "建立分類" : "Create Category";
 
+        settings[LinkLibraryIndex].title = CurrentLanguage == AppLanguage.SimplifiedChinese
+            ? "链接外部曲库"
+            : IsChinese ? "連結外部曲庫" : "Link External Library";
+
+        settings[DeveloperToolsIndex].title = CurrentLanguage == AppLanguage.SimplifiedChinese
+            ? "开发者选项"
+            : IsChinese ? "開發者選項" : "Developer Tools";
+
+        settings[PianoSpaceIndex].title = simplified ? "钢琴空间感"
+            : zh ? "鋼琴空間感" : "Piano Space";
+        settings[PianoResonanceIndex].title = simplified ? "琴弦共鸣"
+            : zh ? "琴弦共鳴" : "String Resonance";
+
         settings[InputModeIndex].discreteLabels = simplified
-            ? new[] { "键盘", "MIDI（原配置）", "MIDI 键盘" }
+            ? new[] { "键盘", "MIDI（原配置）", "MIDI 键盘", "MIDI（自适应）" }
             : zh
-                ? new[] { "鍵盤", "MIDI（原配置）", "MIDI 鍵盤" }
-                : new[] { "Keyboard", "MIDI (Legacy)", "MIDI Keyboard" };
+                ? new[] { "鍵盤", "MIDI（原配置）", "MIDI 鍵盤", "MIDI（自適應）" }
+                : new[] { "Keyboard", "MIDI (Legacy)", "MIDI Keyboard", "MIDI (Adaptive)" };
         SetOnOffLabels(DebugModeIndex, zh);
         SetOnOffLabels(PianoPreviewIndex, zh);
         settings[VisualLayoutModeIndex].minLabel = zh ? "一般" : "General";
@@ -1351,7 +1683,9 @@ public partial class SimpleCarouselSettings : MonoBehaviour
         settings[TimingSensitiveVisualsIndex].maxLabel = simplified ? "实际击打位置" : zh ? "實際擊打位置" : "Actual Timing";
         settings[KeyboardScreenBottomIndex].minLabel = simplified ? "轨道旁" : zh ? "軌道旁" : "Beside Track";
         settings[KeyboardScreenBottomIndex].maxLabel = simplified ? "画面底部" : zh ? "畫面底部" : "Screen Bottom";
-        settings[LanguageIndex].discreteLabels = new[] { "繁體中文", "简体中文", "English" };
+        // 每種語言印自己的名字，不跟著介面語言翻 —— 看得懂那個名字的人才是要選它的人。
+        settings[LanguageIndex].discreteLabels =
+            new[] { "繁體中文", "简体中文", "English", "日本語", "한국어" };
         settings[ComboDisplayIndex].discreteLabels = IsChinese
             ? new[] { "左上", "中上", "Track 上", "中央" }
             : new[] { "Top Left", "Top Center", "On Track", "Center" };
@@ -1411,9 +1745,12 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             : zh ? "長條魔法陣" : "Hold Magic Circle";
         SetOnOffLabels(HoldMagicCircleIndex, zh);
 
-        settings[ShowPedalCuesIndex].title = simplified ? "踏板提示"
-            : zh ? "踏板提示" : "Pedal Cues";
+        // 改叫「特效」不是「提示」：這個開關關掉的不只是落下的踏板音符，而是
+        // 整組踏板視覺 —— 踩下／放開的框、判定線上的光牆、火花、側光全部一起沒。
+        // PedalNoteRenderer.Place 的 cuesHidden 早退排在 PlaceBracket 前面，所以
+        // 它本來就是一個總開關，只是名字沒有說出來。
         SetOnOffLabels(ShowPedalCuesIndex, zh);
+        RefreshPedalEffectLock();
 
         settings[ShowCentreCueIndex].title = simplified ? "中央提示"
             : zh ? "中央提示" : "Centre Cue";
@@ -1428,7 +1765,53 @@ public partial class SimpleCarouselSettings : MonoBehaviour
 
         settings[StrikeCueHeightIndex].title = simplified ? "按键提示长度"
             : zh ? "按鍵提示長度" : "Key Cue Length";
+        settings[MistouchCueHeightIndex].title = simplified ? "误触提示长度"
+            : zh ? "誤觸提示長度" : "Mistouch Cue Length";
 
+        settings[NoteArcHeightIndex].title = simplified ? "抛物线顶点"
+            : zh ? "拋物線頂點" : "Arc Height";
+        settings[NoteArcLengthIndex].title = simplified ? "弧线全长"
+            : zh ? "弧線全長" : "Arc Span";
+        settings[NoteArcSpawnIndex].title = simplified ? "生成距离"
+            : zh ? "生成距離" : "Spawn Distance";
+        settings[NoteArcCurveIndex].title = simplified ? "落下曲线"
+            : zh ? "落下曲線" : "Arc Curve";
+        settings[NoteArcCurveIndex].discreteLabels = simplified
+            ? new[] { "本家", "抛物线" }
+            : zh
+                ? new[] { "本家", "拋物線" }
+                : new[] { "Arcade", "Parabola" };
+        settings[NoteFallModeIndex].title = simplified ? "落下方式"
+            : zh ? "落下方式" : "Note Fall";
+        settings[NoteFallModeIndex].discreteLabels = simplified
+            ? new[] { "倾斜", "抛物线" }
+            : zh
+                ? new[] { "傾斜", "拋物線" }
+                : new[] { "Tilt", "Arc" };
+
+        settings[FrameRateCapIndex].title = simplified ? "帧率上限"
+            : zh ? "幀率上限" : "Frame Rate";
+        settings[FrameRateCapIndex].discreteLabels = simplified
+            ? new[] { "30", "60", "跟随屏幕" }
+            : zh
+                ? new[] { "30", "60", "跟隨螢幕" }
+                : new[] { "30", "60", "Display" };
+        settings[RenderScaleIndex].title = simplified ? "渲染分辨率"
+            : zh ? "渲染解析度" : "Render Resolution";
+        settings[BloomQualityIndex].title = simplified ? "光晕"
+            : zh ? "光暈" : "Bloom";
+        settings[BloomQualityIndex].discreteLabels = simplified
+            ? new[] { "关", "一般", "高画质" }
+            : zh
+                ? new[] { "關", "一般", "高畫質" }
+                : new[] { "Off", "Normal", "High" };
+        settings[PianoVoicesIndex].title = simplified ? "钢琴发声数"
+            : zh ? "鋼琴發聲數" : "Piano Voices";
+        settings[PianoVoicesIndex].discreteLabels = simplified
+            ? new[] { "32", "64", "128", "全部" }
+            : zh
+                ? new[] { "32", "64", "128", "全部" }
+                : new[] { "32", "64", "128", "All" };
         settings[ApplyArcadeIndex].title = simplified ? "一键套用本家"
             : zh ? "一鍵套用本家" : "Apply Arcade Settings";
 
@@ -1440,8 +1823,12 @@ public partial class SimpleCarouselSettings : MonoBehaviour
                 ? new[] { "即時反饋", "類原型", "自訂" }
                 : new[] { "Responsive", "Classic", "Custom" };
 
-        SetButtonCaption(closeButton, simplified ? "关闭" : zh ? "關閉" : "Close");
-        SetButtonCaption(settingsButton, simplified ? "设置" : zh ? "設定" : "Settings");
+        // 這兩個是和別的畫面共用的字：「關閉」在這裡是 Close（閉じる），
+        // 不是設定下拉裡那個 Off（オフ）—— 所以走不加前綴的那一支。
+        SetButtonCaption(closeButton,
+            LocalizedShared(simplified ? "关闭" : zh ? "關閉" : "Close"));
+        SetButtonCaption(settingsButton,
+            LocalizedShared(simplified ? "设置" : zh ? "設定" : "Settings"));
         if (settingsPanel != null)
         {
             TextMeshProUGUI[] localizedText =
@@ -1449,9 +1836,41 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             for (int i = 0; i < localizedText.Length; i++)
                 ClassicalBookUITheme.ApplyLocalizedFont(localizedText[i]);
         }
+        // 日／韓：上面整段算出來的是繁體，這裡一次換成譯文。**一定要在
+        // UpdateDisplay 之前**，畫面上的字是從 settings[] 讀的。
+        LocalizeSettingStrings();
         RuntimeSongLibraryPanel.RefreshActiveLocalization();
         ConfigurePreviewSong(false);
         UpdateDisplay();
+    }
+
+    /// <summary>
+    /// 日／韓：把 <c>settings[]</c> 裡每一條字串換成譯文。
+    /// </summary>
+    /// <remarks>
+    /// 掃陣列而不是在 110 個指派上各加一次呼叫：新加一項設定時不必記得加，
+    /// 自動就被蓋到。重複跑也沒事 —— 日文字串不是鍵，查不到就原樣留著。
+    /// </remarks>
+    private void LocalizeSettingStrings()
+    {
+        if (settings == null || !Localize.UsesTable(CurrentLanguage)) return;
+        for (int i = 0; i < settings.Length; i++)
+        {
+            SettingData setting = settings[i];
+            if (setting == null) continue;
+            setting.title = LocalizedSetting(setting.title);
+            setting.unit = LocalizedSetting(setting.unit);
+            setting.minLabel = LocalizedSetting(setting.minLabel);
+            setting.maxLabel = LocalizedSetting(setting.maxLabel);
+            // 標題（「語言」→「言語」）要翻，**選項不翻**：那是各語言自己的名字
+            // （繁體中文／English／日本語…），看得懂那個名字的人才是要選它的人。
+            // 今天那五個名字都還不是鍵，但只要有誰把「繁體中文」加成鍵，這一列就會
+            // 被偷偷翻掉，而那種錯很難追。明寫跳過。
+            string[] labels = i == LanguageIndex ? null : setting.discreteLabels;
+            if (labels == null) continue;
+            for (int j = 0; j < labels.Length; j++)
+                labels[j] = LocalizedSetting(labels[j]);
+        }
     }
 
     private void SetOnOffLabels(int index, bool zh)
