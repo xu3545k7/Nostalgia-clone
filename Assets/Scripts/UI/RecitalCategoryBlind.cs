@@ -179,6 +179,7 @@ public sealed class RecitalCategoryBlind : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("recitalBlind");
         if (time < 0f) return;
         time += Time.unscaledDeltaTime;
         float t = span > 0f ? Mathf.Clamp01(time / span) : 1f;

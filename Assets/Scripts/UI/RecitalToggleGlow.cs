@@ -113,6 +113,7 @@ internal sealed class RecitalToggleGlow : UIBehaviour,
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selToggle");
         bool dirty = false;
         if (!Mathf.Approximately(glow, glowTarget))
         {

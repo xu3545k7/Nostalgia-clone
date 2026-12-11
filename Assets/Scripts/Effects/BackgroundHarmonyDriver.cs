@@ -266,11 +266,32 @@ namespace Effects
             }
         }
 
+        /// <summary>場景裡那個 <see cref="GameBackgroundManager"/>，找到就不再找。</summary>
+        /// <remarks>
+        /// **失敗也要節流。** `FindAnyObjectByType` 預設看不到停用中的物件，而選曲
+        /// 畫面把 GameplayRoot 整個關著 —— 於是那個畫面「永遠找不到」，`cachedBackground`
+        /// 一直是 null，光靠 null 判斷等於完全沒有快取：這個 Update 每一幀都在掃
+        /// 全場物件表（實測選曲畫面 `bgHarmony=0.20ms`／幀，遊戲中慢幀 5.31ms、
+        /// 最糟 49.32ms）。
+        ///
+        /// 找得到的時候行為不變（填滿之後一次都不會再搜）；找不到才每 0.25 秒重試
+        /// 一次。所有呼叫端都是每幀輪詢的迴圈（模糊、封面矩形、廳堂），慢四分之一
+        /// 秒看不出來 —— 本來最急的 <see cref="RetryCoverIfMissing"/> 自己就是一秒
+        /// 一次，<see cref="UpdateConcertHall"/> 是 0.4 秒一次。
+        ///
+        /// 物件被摧毀時 Unity 的 `== null` 會成立，所以換場景之後會自己重找。
+        /// </remarks>
         private GameBackgroundManager CachedBackground()
         {
-            if (cachedBackground == null) cachedBackground = FindAnyObjectByType<GameBackgroundManager>();
+            if (cachedBackground != null) return cachedBackground;
+            if (Time.unscaledTime - lastBackgroundSearchTime < 0.25f) return null;
+            lastBackgroundSearchTime = Time.unscaledTime;
+            HitchProbe.Mark("bgFindManager");
+            cachedBackground = FindAnyObjectByType<GameBackgroundManager>();
             return cachedBackground;
         }
+
+        private float lastBackgroundSearchTime = float.NegativeInfinity;
 
         /// <summary>
         /// 影片播放中要一直盯著那張貼圖：VideoPlayer 換 RenderTexture 時
@@ -345,7 +366,7 @@ namespace Effects
             if (Time.unscaledTime - lastCoverRetryTime < 1f) return;
             lastCoverRetryTime = Time.unscaledTime;
 
-            var manager = FindAnyObjectByType<GameBackgroundManager>();
+            var manager = CachedBackground();
             var candidate = manager != null && manager.backgroundImage != null
                 ? manager.backgroundImage.texture : null;
             // 背景上掛著的可能已經是我們自己模糊過的那一張，那不是新封面。
@@ -717,6 +738,7 @@ namespace Effects
         {
             trackRenderers.Clear();
             appliedJudgmentZ = float.NaN;
+            HitchProbe.Mark("bgScanRenderers");
             foreach (var r in FindObjectsByType<Renderer>())
             {
                 var mats = r.sharedMaterials;
@@ -752,17 +774,42 @@ namespace Effects
             }
         }
 
+        /// <summary>找不到判定線或軌道時，多久才回頭再找一次。</summary>
+        /// <remarks>
+        /// **自己一個時鐘，不和 <see cref="lastSearchTime"/> 共用。** 那一個被
+        /// <see cref="ApplyTrackGlass"/> 和 <see cref="ApplyTrackHidden"/> 共用，而它們
+        /// 在這支之前跑 —— 再接一個進去的話，誰先跑誰就吃掉那 0.5 秒的額度，這一支
+        /// 會被餓著。
+        /// </remarks>
+        private float lastClipSearchTime = float.NegativeInfinity;
+
         private void ApplyTrackJudgmentClip()
         {
+            // **兩道全場搜尋都要節流。** `GameObject.Find` 只看得到**啟用中**的物件，
+            // 而選曲畫面把 GameplayRoot 關著（見 scene-singleton-trap 那一類的狀況），
+            // 所以在那個畫面 `cachedJudgmentLine` 永遠填不滿、`trackRenderers` 也永遠
+            // 是空的 —— 於是 `GameObject.Find`（走過整個啟用中的階層比字串）和
+            // `CollectTrackRenderers`（`FindObjectsByType<Renderer>()` 再對每個材質比
+            // shader 名字）每一幀各跑一次。實測 `[SlowFrames]` 上 `bgHarmony=0.53ms`
+            // ／幀，是選曲畫面唯一剩下的大戶，而那個畫面根本沒有軌道可以上色。
+            //
+            // 兩個姊妹方法早就用 `lastSearchTime` 擋住一模一樣的事，只有這一支漏了。
+            // 找到之後快取就滿了，之後一次都不會再搜；沒找到才每 0.5 秒重試一次。
             if (cachedJudgmentLine == null)
             {
+                if (Time.unscaledTime - lastClipSearchTime < 0.5f) return;
+                lastClipSearchTime = Time.unscaledTime;
                 GameObject line = GameObject.Find("JudgmentLine");
                 cachedJudgmentLine = line != null ? line.transform : null;
             }
             if (cachedJudgmentLine == null) return;
 
             if (trackRenderers.Count == 0)
+            {
+                if (Time.unscaledTime - lastClipSearchTime < 0.5f) return;
+                lastClipSearchTime = Time.unscaledTime;
                 CollectTrackRenderers();
+            }
             if (trackRenderers.Count == 0) return;
 
             float judgmentZ = cachedJudgmentLine.position.z;
@@ -833,7 +880,9 @@ namespace Effects
         private bool EnsureBackdrop()
         {
             if (backdrop != null) return true;
-            var manager = FindAnyObjectByType<GameBackgroundManager>();
+            // backdrop 還沒出現時，這一支會被 UpdateBackdropBlur 和 UpdateConcertHall
+            // 各自每幀叫一次 —— 走快取，不要兩次全場搜尋。
+            var manager = CachedBackground();
             if (manager == null || manager.backgroundImage == null) return false;
             backdrop = manager.backgroundImage;
             if (!backdropCaptured)
@@ -845,9 +894,21 @@ namespace Effects
             return true;
         }
 
+        /// <remarks>
+        /// **一定要走 <see cref="CachedBackground"/>。** 這一支是從
+        /// <see cref="UpdateBackdropBlur"/> 每一幀無條件叫的（`UpdateConcertHall`
+        /// 那邊的呼叫早就節流到 0.4 秒一次，註解也寫著「這個查詢會掃場景」——
+        /// 只有模糊那條路漏了），所以沒快取的 `FindAnyObjectByType` 就等於
+        /// **每一幀掃一次全場物件表**，成本跟著場景大小走。
+        ///
+        /// 實測（建置版）：`[SlowFrames]` 上 `bgHarmony` 在選曲畫面 0.20ms／幀、
+        /// 遊戲中全體 0.50ms／幀、慢幀 5.31ms，最糟那一格 49.32ms —— 那是整份
+        /// log 裡 C# 側最大的單一數字，而這個 Update 在找到軌道之後本來沒有別的
+        /// 事可做。`isPlaying` 仍然每次重讀，只有「那個 manager 是誰」被快取。
+        /// </remarks>
         private bool IsVideoPlaying()
         {
-            var manager = FindAnyObjectByType<GameBackgroundManager>();
+            var manager = CachedBackground();
             var player = manager != null ? manager.videoPlayer : null;
             return player != null && player.isPlaying;
         }

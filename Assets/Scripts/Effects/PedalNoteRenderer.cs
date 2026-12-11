@@ -515,7 +515,13 @@ public sealed class PedalNoteRenderer : MonoBehaviour
 
     private void LateUpdate()
     {
-        using (HitchProbe.Measure("pedalFx")) LateUpdateCore();
+        // **這裡故意不再包一層總計。** 以前是 `HitchProbe.Measure("pedalFx")` 包住
+        // 整個 LateUpdateCore，而底下的 pedRefresh／pedPlace／pedMesh／pedArc 都在
+        // 它裡面 —— 於是 `[SlowFrames]` 的 `marked` 把同一段時間算了兩三次，
+        // `unmarkedCs` 變成負數（實測 marked=2.7 > cs=2.2），整個欄位失去意義。
+        // 子段加起來就是原本的 pedalFx（實測 pedPlace 0.44 / pedalFx 0.45，
+        // 擺放迴圈就是 98%），所以總計那一層沒有資訊。
+        LateUpdateCore();
     }
 
     private void LateUpdateCore()
@@ -543,14 +549,15 @@ public sealed class PedalNoteRenderer : MonoBehaviour
         EnsurePhysicalPedal();
         SetPhysicalPedalVisible(true);
 
-        bool hasChartPedal = RefreshPedal();
+        bool hasChartPedal;
+        using (HitchProbe.Measure("pedRefresh")) hasChartPedal = RefreshPedal();
 
         // The render clock, not the judgment clock: this is something the eye reads,
         // and it has to agree with where the notes are drawn.
         float songMs = conductor.renderSongPosition;
         float speed = spawner.speed;
         float judgmentZ = ResolveJudgmentZ();
-        UpdatePhysicalPedal(songMs, judgmentZ);
+        using (HitchProbe.Measure("pedPhys")) UpdatePhysicalPedal(songMs, judgmentZ);
 
         if (!hasChartPedal)
         {
@@ -565,7 +572,7 @@ public sealed class PedalNoteRenderer : MonoBehaviour
         if (pool.Count < MaxVisible && VelocityHalo.Material != null &&
             VelocityHalo.AdditiveMaterial != null)
         {
-            Rent(pool.Count).Object.SetActive(false);
+            using (HitchProbe.Measure("pedRent")) Rent(pool.Count).Object.SetActive(false);
         }
 
         // 拋物線模式下，踏板和音符用同一個生成距離——不然音符還沒出現，
@@ -591,8 +598,15 @@ public sealed class PedalNoteRenderer : MonoBehaviour
             if (tailZ - Mathf.Max(headZ, judgmentZ) <= 0f) continue;
 
             bool snappedPress = i < playableSnapped.Count && playableSnapped[i];
-            Place(Rent(used), span, headZ, tailZ, judgmentZ, songMs, speed, snappedPress,
-                  spawner.travelTimeSeconds);
+            // 命中次數＝這一幀畫了幾顆踏板。**這幾個區段要互斥**，否則
+            // `[SlowFrames]` 的 `marked` 會把同一段時間算兩次、`unmarkedCs` 變負數
+            // （實測 marked=2.7 > cs=2.2）。所以外層的總計和 Place 內部的細分都
+            // 不要再加回來 —— 2026-12-02 量過一輪，答案是：pedPlace 0.44 佔
+            // pedalFx 0.45 的 98%，裡面網格上傳只有 0.08（18%），弧線逐頂點位移
+            // 和每幀的音符掃描都在 0.08 以下。成本在逐顆生頂點。
+            using (HitchProbe.Measure("pedPlace"))
+                Place(Rent(used), span, headZ, tailZ, judgmentZ, songMs, speed, snappedPress,
+                      spawner.travelTimeSeconds);
             used++;
         }
 

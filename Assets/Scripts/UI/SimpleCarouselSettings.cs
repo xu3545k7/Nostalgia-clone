@@ -605,7 +605,11 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             new SettingData { title = "Judgment Offset", value = 0f, min = -500f, max = 500f, step = 1f, unit = "ms", fastSelect = true },
             new SettingData { title = "Music Playback Offset", value = 0f, min = -3000f, max = 3000f, step = 1f, unit = "ms", fastSelect = true },
             new SettingData { title = "Piano Preview", value = 0f, min = 0f, max = 1f, step = 1f, unit = "", isToggle = true },
-            new SettingData { title = "Track Video Dimmer", value = 0.4f, min = 0f, max = 1f, step = 0.05f, unit = "%", isPercentage = true },
+            // 影片遮罩只開 95%～100%：影片亮度是 1 - 這個值，95% 以下全部都亮到
+            // 沒辦法看譜。0.5% 一格（原本 5% 一格，這一段只有 90/95/100 三個停點）。
+            new SettingData { title = "Track Video Dimmer", value = SettingsManager.TrackVideoDimmerFloor,
+                min = SettingsManager.TrackVideoDimmerFloor, max = 1f, step = 0.005f,
+                unit = "%", isPercentage = true },
             new SettingData { title = "Display Mode", value = 0f, min = 0f, max = 1f, step = 1f, unit = "", isToggle = true, minLabel = "General", maxLabel = "88 Keys" },
             new SettingData { title = "Note Thickness", value = 2f, min = 0.5f, max = 4f, step = 0.1f, unit = "" },
             new SettingData { title = "Track Line Opacity", value = 1f, min = 0f, max = 1f, step = 0.05f, unit = "%", isPercentage = true },
@@ -1118,7 +1122,15 @@ public partial class SimpleCarouselSettings : MonoBehaviour
             return setting.discreteLabels[index];
         }
         if (setting.isToggle) return setting.value >= (setting.min + setting.max) * 0.5f ? setting.ResolveMaxLabel() : setting.ResolveMinLabel();
-        if (setting.isPercentage) return $"{(setting.value * 100):F0}{setting.unit}";
+        if (setting.isPercentage)
+        {
+            // 一格不到 1% 的拉桿要補一位小數，不然 95.5% 和 96% 會顯示成同一個數字
+            // ——看起來就是「拉了沒反應」。
+            bool fine = setting.step > 0f && setting.step * 100f < 0.999f;
+            return fine
+                ? $"{(setting.value * 100):F1}{setting.unit}"
+                : $"{(setting.value * 100):F0}{setting.unit}";
+        }
         if (setting.step >= 1f) return $"{setting.value:F0}{setting.unit}";
         if (!Mathf.Approximately(setting.step * 10f, Mathf.Round(setting.step * 10f)))
             return $"{setting.value:F2}{setting.unit}";

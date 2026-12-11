@@ -226,6 +226,7 @@ public sealed class SelectionKeyControl : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selKeys");
         // 每幀確認自己還綁在一個**活著**的管理器上。不是只在一開始綁一次：管理器
         // 會因為 GameplayRoot 被關掉而停擺，也會被 GameManager 直接 Destroy。
         if (boundManager == null || !boundManager.isActiveAndEnabled)
@@ -466,9 +467,24 @@ public sealed class SelectionKeyControl : MonoBehaviour
 
     private bool IsKeyDown(int key) => key >= 0 && key < keyDown.Length && keyDown[key];
 
+    /// <summary>設定頁那一份。場景裡只有一個，所以找到就留著。</summary>
+    /// <remarks>
+    /// 以前這裡每次呼叫都 `FindAnyObjectByType`，而 <see cref="Update"/> 每幀問一次。
+    /// `FindObjectsInactive.Include` 是最貴的那個版本（連關著的物件一起走），實測
+    /// `[SlowFrames]` 上 `selKeys=0.54ms`／幀 —— 144Hz 一格 6.94ms，光這一句就 8%。
+    ///
+    /// 它在 `main_scene` 裡，沒有任何程式用 `AddComponent` 建它，所以**不會換人**
+    /// （MIDI 管理器那種「會死也會換」的情況在這裡不存在，見 <see cref="boundManager"/>
+    /// 的註解）。留著的那一份被 Destroy 時 Unity 的 `== null` 會是 true，自然重找；
+    /// 還沒載好時也是 null，下一幀再問一次就有了。
+    /// </remarks>
+    private static SimpleCarouselSettings cachedSettings;
+
     private static SimpleCarouselSettings SimpleCarouselSettingsRef()
     {
-        return FindAnyObjectByType<SimpleCarouselSettings>(FindObjectsInactive.Include);
+        if (cachedSettings == null)
+            cachedSettings = FindAnyObjectByType<SimpleCarouselSettings>(FindObjectsInactive.Include);
+        return cachedSettings;
     }
 
     /// <summary>

@@ -108,7 +108,11 @@ public class BeatLineController : MonoBehaviour
         // If reached or passed, return to pool
         if (timingSongPos >= startTime)
         {
-            try { JudgmentLineGlow.GetOrCreate()?.TriggerBeatPulse(); } catch { }
+            // 一條拍子線走到判定線了：整條線呼一口氣（會脹會縮的一圈光暈）。
+            // 原本是 JudgmentLineGlow.TriggerBeatPulse() —— 把整條線的 emission
+            // 衝到 1.35、再乘 shader 的 _PulseStrength 3.5。180 BPM 下一秒三次，
+            // 而且和每一次打擊的閃光搶同一個 coroutine。
+            try { Effects.JudgmentLineWave.Breath(); } catch { }
             if (beatLineSpawner != null) beatLineSpawner.ReturnBeatLine(gameObject);
             else Destroy(gameObject);
             return;

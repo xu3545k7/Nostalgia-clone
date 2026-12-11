@@ -3458,6 +3458,7 @@ public sealed class PracticeRoomScreen : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("pracBrowse");
         FitCentreToScreen();
         HandleKeyboard();
 
@@ -4369,6 +4370,7 @@ internal sealed class DifficultyCardFill : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("pracCardFill");
         if (!running) return;
         time += Time.unscaledDeltaTime;
         float t = Mathf.Clamp01(time / span);
@@ -5163,6 +5165,7 @@ public sealed class MarqueeText : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("pracMarquee");
         if (label == null || rect == null) return;
 
         // 字換了就重量。靠外面記得呼叫 Bind 是遲早會漏的 —— 漏掉的那一次，跑馬燈
@@ -5461,6 +5464,7 @@ internal sealed class SmoothList : MonoBehaviour, IScrollHandler
 
     private void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("pracSmooth");
         if (scroll == null || scroll.content == null) return;
         float current = scroll.content.anchoredPosition.y;
 

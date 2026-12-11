@@ -494,9 +494,17 @@ public class GameSettings
     public PianoAutoPedal pianoAutoPedal = PianoAutoPedal.Off;
 
     [Header("Video Background")]
-    [Tooltip("Black overlay intensity applied to the gameplay track when a background video is active. 0 = no overlay, 1 = fully black.")]
-    [Range(0f, 1f)]
-    public float trackVideoDimmer = 0.4f;
+    // 這個值直接就是「影片要被壓掉多少」：背景那張 RawImage（影片就畫在上面）的
+    // 亮度是 1 - trackVideoDimmer，一次方、沒有曲線。所以 40% 的時候影片還有六成
+    // 亮度，在遊玩中整片都在動，根本沒辦法看譜；要到 95% 才剩五成的一成。
+    //
+    // **可調的只有 95%～100%。** 看起來很窄，其實那段才是全部的作用範圍：影片亮度
+    // 從 5% 掉到 0，換算成人眼看到的明度（≈ L^(1/2.2)）佔了整條的 26%，而 95% 以下
+    // 不管填多少都只是「亮得沒辦法玩」的不同程度。下限是
+    // SettingsManager.TrackVideoDimmerFloor。
+    [Tooltip("How much a background video is masked while playing. The video's brightness is 1 - this value, so only the 0.95-1.00 band is usable.")]
+    [Range(SettingsManager.TrackVideoDimmerFloor, 1f)]
+    public float trackVideoDimmer = SettingsManager.TrackVideoDimmerFloor;
 }
 
 public class SettingsManager : MonoBehaviour
@@ -732,7 +740,14 @@ public class SettingsManager : MonoBehaviour
             }
             if (gameSettings != null && !json.Contains("trackVideoDimmer"))
             {
-                gameSettings.trackVideoDimmer = 0.4f;
+                gameSettings.trackVideoDimmer = TrackVideoDimmerFloor;
+            }
+            // 舊存檔的範圍是 0～100%，整段 95% 以下現在拉桿到不了。不抬上來的話
+            // 存著 40% 的人會看到拉桿停在 95%、影片卻還是六成亮（讀到的和生效的
+            // 不是同一個數字），而這種不一致是完全無聲的。
+            if (gameSettings != null && gameSettings.trackVideoDimmer < TrackVideoDimmerFloor)
+            {
+                gameSettings.trackVideoDimmer = TrackVideoDimmerFloor;
             }
             if (gameSettings != null && !json.Contains("visualLayoutMode"))
             {
@@ -936,10 +951,11 @@ public class SettingsManager : MonoBehaviour
         SetTrackMarbleTheme(gameSettings.trackMarbleTheme);
 
         // Apply track dimmer to GameBackgroundManager so track visuals update immediately.
+        // 走屬性而不是直接讀欄位：場景裡序列化的那一份可能還是舊範圍的數字。
         var backgroundManager = FindAnyObjectByType<GameBackgroundManager>();
         if (backgroundManager != null)
         {
-            backgroundManager.ApplyTrackDimmerSetting(gameSettings.trackVideoDimmer);
+            backgroundManager.ApplyTrackDimmerSetting(TrackVideoDimmer);
         }
         
         //Debug.Log($"Settings applied - Hit: {gameSettings.hitSoundVolume}, Music: {gameSettings.musicVolume}, Speed: {gameSettings.defaultSpeed}, Delay: {gameSettings.gameStartDelay}");
@@ -1317,7 +1333,20 @@ public class SettingsManager : MonoBehaviour
     public float TrackComboScreenHeight => gameSettings != null
         ? Mathf.Clamp01(gameSettings.trackComboScreenHeight)
         : 0.35f;
-    public float TrackVideoDimmer => gameSettings != null ? gameSettings.trackVideoDimmer : 0f;
+    /// <summary>
+    /// 影片遮罩可調的下限。95% 以下影片都亮到沒辦法看譜，見
+    /// <c>GameSettings.trackVideoDimmer</c> 的說明。
+    /// </summary>
+    public const float TrackVideoDimmerFloor = 0.95f;
+
+    /// <remarks>
+    /// **夾一次是必要的，不是保險。** `gameSettings` 是 SettingsManager 上的
+    /// SerializeField，場景和 prefab 裡那一份存的是改欄位初始值之前的舊數字，
+    /// 光改上面的初始值不會動到已經序列化的那一份。
+    /// </remarks>
+    public float TrackVideoDimmer => gameSettings != null
+        ? Mathf.Clamp(gameSettings.trackVideoDimmer, TrackVideoDimmerFloor, 1f)
+        : TrackVideoDimmerFloor;
 
     // Setters with immediate application
     public void SetHitSoundVolume(float volume)
@@ -1523,7 +1552,7 @@ public class SettingsManager : MonoBehaviour
         {
             gameSettings = new GameSettings();
         }
-        gameSettings.trackVideoDimmer = Mathf.Clamp01(value);
+        gameSettings.trackVideoDimmer = Mathf.Clamp(value, TrackVideoDimmerFloor, 1f);
         var backgroundManager = FindAnyObjectByType<GameBackgroundManager>();
         if (backgroundManager != null)
         {

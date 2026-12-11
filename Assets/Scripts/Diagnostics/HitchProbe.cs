@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
 
@@ -56,6 +56,10 @@ public static class HitchProbe
     private static readonly string[] prevNames = new string[MaxStages];
     private static readonly double[] prevMs = new double[MaxStages];
     private static readonly int[] prevHits = new int[MaxStages];
+    /// <summary>Report 印到哪了。用旗標而不是把 prevMs 歸零，見 Report 裡的說明。</summary>
+    private static readonly bool[] reportPrinted = new bool[MaxStages];
+    /// <summary>已經走過一整格了嗎。第一格的 frameMs 不屬於我們，見 BeginFrame。</summary>
+    private static bool sawFirstFrame;
     private static int prevCount;
     private static double prevTotalMs;
     private static int prevGcCount;
@@ -143,11 +147,25 @@ public static class HitchProbe
     /// <summary>
     /// 一格的開始：把上一格的量測收起來，需要的話報告出去。
     /// </summary>
+    /// <remarks>
+    /// **收起來要排在報告前面。** 原本的順序是「先報告、再把這一輪的區段搬進
+    /// prev」，而 prev 裡放的是上一次搬進去的東西 —— 也就是**再往前一格**的區段。
+    /// 於是報告出來的 <c>frameMs</c> 和它列出的區段差了一格：
+    ///
+    /// <code>
+    /// B(k)：報告 dur(k-1)，但 prev 是 B(k-1) 搬進去的 → 區段屬於第 k-2 格
+    /// </code>
+    ///
+    /// 持續性的成本看不出差別（整個視窗平均起來一樣），但**一次性的尖峰會被歸到
+    /// 錯的那一格**，而那正是 <c>worst=</c> 要回答的問題。順序改成先搬再報告，
+    /// <c>frameMs</c>、<c>cs</c>、區段就都是同一格的了。
+    ///
+    /// GC 和堆的更新仍然留在報告**後面**：<see cref="Report"/> 自己要用
+    /// <c>prevGcCount</c>／<c>prevHeapBytes</c> 算差值，先更新就全變成 0。
+    /// </remarks>
     internal static void BeginFrame()
     {
         double frameMs = Time.unscaledDeltaTime * 1000d;
-        if (frameMs > ReportThresholdMs && prevCount >= 0) Report(frameMs);
-        if (prevCount >= 0) AccumulateSlowFrames(frameMs, System.GC.CollectionCount(0) - prevGcCount);
 
         prevCount = stageCount;
         prevTotalMs = 0d;
@@ -158,11 +176,20 @@ public static class HitchProbe
             prevHits[i] = stageHits[i];
             prevTotalMs += stageMs[i];
         }
-        prevGcCount = System.GC.CollectionCount(0);
-        prevHeapBytes = System.GC.GetTotalMemory(false);
         prevScriptWallMs = scriptWallMs;
         prevMarkCount = markCount;
         for (int i = 0; i < markCount; i++) prevMarkNames[i] = markNames[i];
+
+        // 第一格的 frameMs 描述的是探針還不存在的那段時間，不要報告它。
+        if (sawFirstFrame)
+        {
+            if (frameMs > ReportThresholdMs) Report(frameMs);
+            AccumulateSlowFrames(frameMs, System.GC.CollectionCount(0) - prevGcCount);
+        }
+        sawFirstFrame = true;
+
+        prevGcCount = System.GC.CollectionCount(0);
+        prevHeapBytes = System.GC.GetTotalMemory(false);
         stageCount = 0;
         markCount = 0;
 
@@ -191,6 +218,11 @@ public static class HitchProbe
         builder.Append(" gc=").Append(gcDelta)
                .Append(" heapDelta=").Append(heapDeltaMb.ToString("+0.0;-0.0;0.0")).Append("MB");
 
+        // **不要在這裡把 prevMs 歸零。** 原本是邊印邊把印過的那一格設成 0 當「已印」
+        // 的記號，而 AccumulateSlowFrames 排在 Report 後面、讀的是同一份陣列 ——
+        // 於是**超過 40ms 的那些格子，區段時間全部以 0 進入慢幀統計**，正好是最想
+        // 知道細節的那幾格。改用另一個旗標陣列。
+        for (int i = 0; i < prevCount; i++) reportPrinted[i] = false;
         bool printedAny = false;
         for (int printed = 0; printed < 6; printed++)
         {
@@ -198,7 +230,7 @@ public static class HitchProbe
             double bestMs = 0.5d;   // 半毫秒以下不值得印
             for (int i = 0; i < prevCount; i++)
             {
-                if (prevMs[i] <= bestMs) continue;
+                if (reportPrinted[i] || prevMs[i] <= bestMs) continue;
                 bestMs = prevMs[i];
                 best = i;
             }
@@ -207,7 +239,7 @@ public static class HitchProbe
                    .Append(prevNames[best]).Append('=').Append(prevMs[best].ToString("0.0"))
                    .Append("ms");
             if (prevHits[best] > 1) builder.Append('×').Append(prevHits[best]);
-            prevMs[best] = 0d;
+            reportPrinted[best] = true;
             printedAny = true;
         }
 
@@ -266,6 +298,25 @@ public static class HitchProbe
     private static double summaryStartedAt = -1d;
     private static double slowThresholdMs;
 
+    // ── 這一輪最糟的那一格 ───────────────────────────────────────────────
+    //
+    // 平均會把尖峰藏起來。實測：[Frame Pacing] 報 max=37.6ms，而 [Hitch] 的逐格
+    // 明細門檻是 40ms —— 每一輪最嚴重的那一格**剛好掉在門檻底下**，於是它只能
+    // 跟另外九十格一起被平均成 avg=9.9ms，什麼細節都看不到。
+    //
+    // 一輪裡出現新高點的次數是 log 級的（幾次而已），所以當場複製一份完整明細
+    // 很便宜，而它回答的是「那一下到底在做什麼」——「每一格都貴」和「偶爾爆一格」
+    // 要修的地方完全不同。
+    private static readonly string[] worstNames = new string[MaxSummaryStages];
+    private static readonly double[] worstMs = new double[MaxSummaryStages];
+    private static readonly int[] worstHits = new int[MaxSummaryStages];
+    private static readonly bool[] worstPrinted = new bool[MaxSummaryStages];
+    private static int worstCount;
+    private static double worstFrameMs;
+    private static double worstCsMs;
+    private static double worstStagesMs;
+    private static int worstGc;
+
     private static double SlowThresholdMs()
     {
         if (slowThresholdMs > 0d) return slowThresholdMs;
@@ -313,6 +364,21 @@ public static class HitchProbe
             if (gcDelta > 0) summarySlowGc += gcDelta;
         }
 
+        if (frameMs > worstFrameMs)
+        {
+            worstFrameMs = frameMs;
+            worstCsMs = prevScriptWallMs;
+            worstStagesMs = prevTotalMs;
+            worstGc = gcDelta > 0 ? gcDelta : 0;
+            worstCount = prevCount < MaxSummaryStages ? prevCount : MaxSummaryStages;
+            for (int i = 0; i < worstCount; i++)
+            {
+                worstNames[i] = prevNames[i];
+                worstMs[i] = prevMs[i];
+                worstHits[i] = prevHits[i];
+            }
+        }
+
         if (now - summaryStartedAt < SlowSummarySeconds) return;
         if (summarySlowFrames >= 3) ReportSlowFrames();
         summaryStartedAt = now;
@@ -320,6 +386,8 @@ public static class HitchProbe
         summaryFrames = summarySlowFrames = summaryGc = summarySlowGc = 0;
         summarySlowFrameMs = summarySlowCsMs = summarySlowStagesMs = 0d;
         summaryAllFrameMs = summaryAllCsMs = 0d;
+        worstFrameMs = worstCsMs = worstStagesMs = 0d;
+        worstCount = worstGc = 0;
     }
 
     private static void ReportSlowFrames()
@@ -368,7 +436,49 @@ public static class HitchProbe
                    .Append((summarySlowMs[best] / n).ToString("0.00")).Append('/')
                    .Append((summaryAllMs[best] / summaryFrames).ToString("0.00"));
         }
+
+        AppendWorstFrame(builder);
         Debug.Log(builder.ToString());
+    }
+
+    /// <summary>
+    /// 把這一輪最糟的那一格附在報告後面。
+    /// </summary>
+    /// <remarks>
+    /// 格式和整輪的平均刻意分開（<c>worst=</c> 之後），因為兩者問的是不同的問題：
+    /// 平均問「基底成本在哪」，這一段問「那一下的 38ms 是誰造成的」。
+    /// <c>engine</c> 和 <c>unmarkedCs</c> 一樣要分開 —— 少了那一層，沒標記的 C#
+    /// 會被誤判成 GPU（整份檔案開頭講的那個坑）。
+    /// </remarks>
+    private static void AppendWorstFrame(System.Text.StringBuilder builder)
+    {
+        if (worstFrameMs <= 0d) return;
+        builder.Append(" || worst=").Append(worstFrameMs.ToString("0.0"))
+               .Append("ms cs=").Append(worstCsMs.ToString("0.0"))
+               .Append(" marked=").Append(worstStagesMs.ToString("0.0"))
+               .Append(" unmarkedCs=").Append((worstCsMs - worstStagesMs).ToString("0.0"))
+               .Append(" engine=").Append((worstFrameMs - worstCsMs).ToString("0.0"));
+        if (worstGc > 0) builder.Append(" gc=").Append(worstGc);
+
+        for (int i = 0; i < worstCount; i++) worstPrinted[i] = false;
+        bool any = false;
+        for (int printed = 0; printed < 6; printed++)
+        {
+            int best = -1;
+            double bestMs = 0.05d;
+            for (int i = 0; i < worstCount; i++)
+            {
+                if (worstPrinted[i] || worstMs[i] <= bestMs) continue;
+                bestMs = worstMs[i];
+                best = i;
+            }
+            if (best < 0) break;
+            worstPrinted[best] = true;
+            builder.Append(any ? ", " : " :: ")
+                   .Append(worstNames[best]).Append('=').Append(worstMs[best].ToString("0.00"));
+            if (worstHits[best] > 1) builder.Append('×').Append(worstHits[best]);
+            any = true;
+        }
     }
 
     /// <summary>每格最先跑，把上一格收起來，並起算這一格的 C# 時間。</summary>

@@ -117,6 +117,10 @@ public class JudgmentManager : MonoBehaviour
         /// <summary>The score's face and rim; one definition, shared with the page.</summary>
         private static Color ScoreFace => ClassicalBookUITheme.ScoreFace;
         private static Color ScoreShadow => ClassicalBookUITheme.ScoreShadow;
+        /// <summary>分數字面上緣的亮端。白字上只提一點暖，不要真的變成金色。</summary>
+        private static readonly Color ScoreSheen = new Color(1f, 0.961f, 0.839f, 1f);
+        /// <summary>字面下緣的暗端。金屬的暗部反射環境，不是把自己調暗。</summary>
+        private static readonly Color ScoreShade = new Color(0.620f, 0.451f, 0.200f, 1f);
         private float _comboPunch;
         private bool _comboHopped;
         private float _comboAlpha = 1f;
@@ -3175,6 +3179,20 @@ public class JudgmentManager : MonoBehaviour
             // LetterSpacing 的說明。
             host.AddComponent<LetterSpacing>().Spacing = 5f;
 
+            // **字面裡的漸層。** 平塗的白色數字是「打出來的字」；上緣留白、
+            // 下緣壓成暖銅，同一個數字就變成一塊受光的金屬 —— 和速度那一塊
+            // 的讀數同一套做法（見 BpmDisplay 的 ReadoutFoot/ReadoutHead）。
+            //
+            // **一定要排在 Shadow 前面。** 這兩顆都是 IMeshModifier，而 uGUI
+            // 是照元件順序跑的。排在後面的話，漸層會連 Shadow 複製出來的那一
+            // 份黑影一起上色，投影的上緣會泛金。
+            //
+            // 漸層是一個字一條、而且是調亮調暗這個字本來的顏色，所以金色的
+            // "SCORE" 和設定預覽的藍／紅 FAST/SLOW 都還是自己的顏色。
+            var inlay = host.AddComponent<ScoreInlayEffect>();
+            inlay.Configure(ScoreFace, ScoreSheen, ScoreFace, 0f);
+            inlay.SetShade(ScoreShade, 0.38f);
+
             // 和結算那顆同一套投影。分數的字是白的、"SCORE" 是金的，兩個都在
             // 這一份投影後面 —— Shadow 動的是整份 mesh，不分字色。
             var drop = host.AddComponent<UnityEngine.UI.Shadow>();
@@ -3271,6 +3289,35 @@ public class JudgmentManager : MonoBehaviour
 
             ApplyComboAlpha(screenComboTMP, _comboAlpha);
             ApplyComboAlpha(trackComboWorldText, _comboAlpha);
+
+            // combo 的數字和速度那一塊的讀數是同一套金屬（2026-12-06 使用者要求）。
+            // 排在跳動後面：跳動動的是頂點位置，而漸層是照頂點的 y 算的 —— 先染
+            // 再跳的話，這一幀的顏色對的是跳之前的位置。
+            GildCombo(screenComboTMP);
+            GildCombo(trackComboWorldText);
+            GildCombo(trackComboTMP);
+            GildCombo(comboTMP);
+        }
+
+        /// <summary>
+        /// combo 的數字染成金屬：下緣暖銅、上緣近白，和速度讀數同一條漸層。
+        /// </summary>
+        /// <remarks>
+        /// **本色要白的。** TMP 會把文字物件的本色乘進頂點顏色裡，而 HUD 的字是
+        /// <c>ScoreFace</c>（米色）—— 留著會讓金屬的亮部偏黃，讀起來像褪色不像
+        /// 受光。"COMBO" 那幾個字自己帶 <c>&lt;color&gt;</c> 標籤，不受影響。
+        /// 要每幀確認一次：<see cref="ApplyComboDisplayLayout"/> 會重跑
+        /// <c>StyleClassicalHudText</c>，把本色寫回米色。
+        ///
+        /// 跳動期間 <see cref="ApplyComboHop"/> 每幀在動頂點，所以漸層也會每幀
+        /// 重寫一次（哨兵對不上）。只有那 0.2 秒，而且就那幾個字。
+        /// </remarks>
+        private static void GildCombo(TMP_Text text)
+        {
+            if (text == null) return;
+            if (text.color != Color.white) text.color = Color.white;
+            MetalDigits.Gild(text, int.MaxValue,
+                MetalDigits.ReadoutFoot, MetalDigits.ReadoutHead);
         }
 
         /// <summary>

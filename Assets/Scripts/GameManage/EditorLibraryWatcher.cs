@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
@@ -47,6 +47,7 @@ public sealed class EditorLibraryWatcher : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("libWatcher");
         if (Time.unscaledTime >= nextPoll)
         {
             nextPoll = Time.unscaledTime + PollSeconds;

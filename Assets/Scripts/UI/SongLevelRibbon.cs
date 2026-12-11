@@ -12,7 +12,7 @@ using UnityEngine.UI;
 /// 而中央那張本來就不印。等級只在卡片底下那塊難度牌上，要低頭去找。
 ///
 /// **為什麼是書籤而不是標籤或印記。** 這個專案的卡片是一本闔起來的樂譜，而夾在書裡、
-/// 從書頭探出一截的絲帶，是這本書本來就有的語彙（<c>StyleCard</c> 的註解寫著書籤
+/// 從書頭探出一截的緞帶，是這本書本來就有的語彙（<c>StyleCard</c> 的註解寫著書籤
 /// 「hang off the edge of the book the way a real bookmark does」）。火漆印在這裡已經
 /// 是**玩家印記**的意思（<c>PlayerProfileCard</c>），拿來講等級會和它打架。
 ///
@@ -103,13 +103,16 @@ public sealed class SongLevelRibbon : MonoBehaviour
     {
         // 難度名在探出來的那一截上：那一截是空的，而且它一眼就說明底下那個數字
         // 是什麼的等級。
-        // 兩行字都在**卡片上的那一段**：探出去那 30 單位是空的絲帶，那一截露在
+        // 兩行字都在**卡片上的那一段**：探出去那 30 單位是空的緞帶，那一截露在
         // 卡片外面，印字上去會像是浮在半空中。
-        tierLabel = AddLabel("Tier", 17f, FontStyles.Bold, new Vector2(Width - 10f, 30f),
+        // 加粗，但展示體的假粗體量是調低過的（`DisplayBoldWeight`）—— 不加粗太細、
+        // 加滿了髮絲會撐成和主筆劃一樣粗。見 <c>ClassicalBookUITheme
+        // .GetDisplayRomanFont</c>。
+        tierLabel = AddLabel("Tier", 18f, FontStyles.Bold, new Vector2(Width - 10f, 30f),
             new Vector2(0f, -(Overhang + 14f)));
         tierLabel.enableAutoSizing = true;
         tierLabel.fontSizeMin = 11f;
-        tierLabel.fontSizeMax = 17f;
+        tierLabel.fontSizeMax = 18f;
         tierLabel.characterSpacing = 3f;
 
         levelLabel = AddLabel("Level", 62f, FontStyles.Bold, new Vector2(Width - 8f, 86f),
@@ -124,7 +127,7 @@ public sealed class SongLevelRibbon : MonoBehaviour
     {
         if (label == null || label.text == text) return;
         label.text = text;
-        ClassicalBookUITheme.ApplyContentFont(label);
+        ClassicalBookUITheme.ApplyDisplayFont(label);
     }
 
     private TextMeshProUGUI AddLabel(string name, float size, FontStyles style,
@@ -148,7 +151,7 @@ public sealed class SongLevelRibbon : MonoBehaviour
         // TMP 在「框高 < 字級 × 1.5」時整段不畫，所以一律 Overflow。
         label.overflowMode = TextOverflowModes.Overflow;
         label.textWrappingMode = TextWrappingModes.NoWrap;
-        ClassicalBookUITheme.ApplyLocalizedFont(label);
+        ClassicalBookUITheme.ApplyDisplayFont(label);
         return label;
     }
 
@@ -231,8 +234,7 @@ public sealed class SongLevelRibbon : MonoBehaviour
         {
             // 牌面和金線用的是整個畫面共用的那兩條規則（難度牌的寶石、樂譜書的紙條
             // 都走這兩個），所以緞帶的顏色和它們一定對得上。
-            silk.Paint(ClassicalBookUITheme.GetDifficultyFace(name, level),
-                ClassicalBookUITheme.GetDifficultyGlow(name, level), tint);
+            silk.Paint(ClassicalBookUITheme.GetDifficultyGlow(name, level), tint);
         }
 
         // 印譜面自己的難度名（MASTER、LUNATIC 這種也照印），不是正規化過的階名：
@@ -245,12 +247,15 @@ public sealed class SongLevelRibbon : MonoBehaviour
 }
 
 /// <summary>
-/// 一條絲帶：長方的身體，尾端開一個 V 口，兩邊各一道金線，左三分之一有一條絲光。
+/// 一條緞帶：圓身的棉布、兩邊各一道滾邊、尾端開一個 V 口、上緣折進書裡，底下一道投影。
 /// </summary>
 /// <remarks>
 /// 一個程序網格而不是五張 Image 疊出來的：這個形狀每張卡上都有一條，而
 /// <c>Image</c> 的九宮格在小於 40 單位的地方會被壓爛（見結算頁那次）。而且 V 口
 /// 沒辦法用矩形拼出來。
+///
+/// **形狀和明暗都在 <see cref="RibbonMesh"/> 裡**，這裡只給尺寸和顏色。難度牌
+/// （<c>DifficultyBadgeGraphic</c>）走同一份，所以兩邊是同一卷帶子。
 /// </remarks>
 [RequireComponent(typeof(CanvasRenderer))]
 internal sealed class RibbonGraphic : MaskableGraphic
@@ -259,16 +264,41 @@ internal sealed class RibbonGraphic : MaskableGraphic
     private const float TailDepth = 40f;
     /// <summary>V 口咬進來多深。</summary>
     private const float Notch = 30f;
-    /// <summary>金線的寬度。一兩個像素的東西，太寬就變成金色的邊框。</summary>
+    /// <summary>滾邊的寬度。一兩個像素的東西，太寬就變成金色的邊框。</summary>
     private const float EdgeWidth = 2.0f;
+    /// <summary>上緣折進書裡的那一道暗有多深。</summary>
+    private const float FoldDepth = 15f;
+    /// <summary>
+    /// 投影往右下偏多少。
+    /// </summary>
+    /// <remarks>
+    /// 這一個數字就是「緞帶疊在卡片上」和「緞帶印在卡片上」的差別。3.5 是壓著
+    /// 卡片的厚度（書籤是夾在書裡的，不是懸空的）—— 再大就變成浮在上面幾公分。
+    /// </remarks>
+    private const float Shadow = 3.5f;
+    /// <summary>
+    /// 帶身是難度色壓暗多少。
+    /// </summary>
+    /// <remarks>
+    /// **為什麼不用 <c>ClassicalBookUITheme.GetDifficultyFace</c>。** 那一個是「從近黑
+    /// 往難度色走兩成」，而近黑是一個**棕**色（0.15/0.075/0.055）—— 它是為**平塗**挑
+    /// 的（平塗的深色才壓得住上面的字），摻八成棕進去之後彩度幾乎沒了。一條灰掉的緞帶
+    /// 不管明暗做得多好都讀成廉價：高級的緞面是深而**濃**，不是深而灰。本來還往難度色
+    /// 提了三成半回來補救，但那是在補一個不該造成的傷。
+    ///
+    /// 改成直接把難度色乘暗。0.60 挑的是「亮度和舊版幾乎一樣，只是把棕拿掉」—— 這樣
+    /// 上面那個米白的等級數字的對比一點都沒讓掉（量過：最糟的金色那一階，字底下最亮
+    /// 處 0.59 對字的 0.945）。
+    ///
+    /// 不直接用難度色本身：帶身要留在光澤底下，不然那片光澤沒有東西可以凸。
+    /// </remarks>
+    private const float BodyGain = 0.60f;
 
-    private Color face = new Color(0.30f, 0.16f, 0.26f, 1f);
     private Color edge = new Color(0.78f, 0.58f, 0.22f, 1f);
     private Color sheenTint = new Color(0.62f, 0.42f, 0.88f, 1f);
 
-    public void Paint(Color faceColour, Color edgeColour, Color tint)
+    public void Paint(Color edgeColour, Color tint)
     {
-        face = faceColour;
         edge = edgeColour;
         sheenTint = tint;
         SetVerticesDirty();
@@ -280,65 +310,20 @@ internal sealed class RibbonGraphic : MaskableGraphic
         Rect r = GetPixelAdjustedRect();
         if (r.width < 6f || r.height < 20f) return;
 
-        float top = r.yMax;
-        float bodyBottom = r.yMin + TailDepth;
-        float left = r.xMin;
-        float right = r.xMax;
-
-        // 絲的受光：左上亮、右下暗，和這個專案其他每一處的受光方向同一邊。
-        Color lit = Scale(face, 1.18f);
-        Color dim = Scale(face, 0.86f);
-
-        Quad(vh, left, bodyBottom, right, top, lit, dim);
-
-        // 尾端：左右兩邊往下掉 TailDepth，中間的 V 口只咬到 TailDepth - Notch。
-        int baseIndex = vh.currentVertCount;
-        AddVert(vh, new Vector2(left, bodyBottom), dim);
-        AddVert(vh, new Vector2(right, bodyBottom), dim);
-        AddVert(vh, new Vector2(right, r.yMin), Scale(face, 0.74f));
-        // V 口的尖端：從尾端的**下緣**往上咬 Notch 深。寫成「身體往下幾單位」
-        // 的話差一個正負號就變成尖端戳進身體裡，而那在小尺度上看起來只是「尾巴
-        // 怪怪的」，不會讓人想到是符號錯了。
-        AddVert(vh, new Vector2((left + right) * 0.5f, r.yMin + Notch), dim);
-        AddVert(vh, new Vector2(left, r.yMin), Scale(face, 0.74f));
-        vh.AddTriangle(baseIndex, baseIndex + 1, baseIndex + 3);
-        vh.AddTriangle(baseIndex + 1, baseIndex + 2, baseIndex + 3);
-        vh.AddTriangle(baseIndex, baseIndex + 3, baseIndex + 4);
-
-        // 絲光：左邊三分之一一條窄的亮帶。真絲的高光是一條，不是整面。
-        float sheenLeft = Mathf.Lerp(left, right, 0.18f);
-        float sheenRight = Mathf.Lerp(left, right, 0.30f);
-        Color sheen = new Color(sheenTint.r, sheenTint.g, sheenTint.b, 0.35f);
-        Quad(vh, sheenLeft, bodyBottom, sheenRight, top, sheen, new Color(sheen.r, sheen.g, sheen.b, 0.12f));
-
-        // 兩道金線壓在邊上。
-        Quad(vh, left, r.yMin, left + EdgeWidth, top, edge, edge);
-        Quad(vh, right - EdgeWidth, r.yMin, right, top, edge, edge);
-    }
-
-    private static void Quad(VertexHelper vh, float x0, float y0, float x1, float y1,
-        Color topColour, Color bottomColour)
-    {
-        int at = vh.currentVertCount;
-        AddVert(vh, new Vector2(x0, y0), bottomColour);
-        AddVert(vh, new Vector2(x0, y1), topColour);
-        AddVert(vh, new Vector2(x1, y1), topColour);
-        AddVert(vh, new Vector2(x1, y0), bottomColour);
-        vh.AddTriangle(at, at + 1, at + 2);
-        vh.AddTriangle(at, at + 2, at + 3);
-    }
-
-    private static void AddVert(VertexHelper vh, Vector2 position, Color colour)
-    {
-        var vertex = UIVertex.simpleVert;
-        vertex.position = position;
-        vertex.color = colour;
-        vh.AddVert(vertex);
-    }
-
-    private static Color Scale(Color colour, float k)
-    {
-        return new Color(Mathf.Clamp01(colour.r * k), Mathf.Clamp01(colour.g * k),
-            Mathf.Clamp01(colour.b * k), colour.a);
+        RibbonMesh.Build(vh, r, new RibbonMesh.Silk
+        {
+            flow = RibbonMesh.Flow.Down,
+            head = RibbonMesh.End.Fold,
+            tail = RibbonMesh.End.Notch,
+            tailDepth = TailDepth,
+            notch = Notch,
+            foldDepth = FoldDepth,
+            edgeWidth = EdgeWidth,
+            shadow = Shadow,
+            face = new Color(sheenTint.r * BodyGain, sheenTint.g * BodyGain,
+                sheenTint.b * BodyGain, 1f),
+            edge = edge,
+            tint = sheenTint,
+        });
     }
 }

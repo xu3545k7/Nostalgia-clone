@@ -333,6 +333,10 @@ public static class ExternalSongLibrary
 
     public static List<LoadedSong> LoadAll(out List<string> warnings)
     {
+        var loadWatch = System.Diagnostics.Stopwatch.StartNew();
+        folderFileCache.Clear();
+        resolveCalls = 0;
+        folderScans = 0;
         EnsureCreated();
         warnings = new List<string>();
         IndexData index = ReadIndex(warnings);
@@ -377,6 +381,11 @@ public static class ExternalSongLibrary
             }
         }
         LoadLinkedLibraries(result, warnings);
+        // 一行就講完這一段花在哪。resolves 遠大於 scans 才表示快取有命中。
+        UnityEngine.Debug.Log($"[SongLib] LoadAll={loadWatch.ElapsedMilliseconds}ms " +
+            $"songs={result.Count} resolves={resolveCalls} folderScans={folderScans}");
+        // 快取不留到 LoadAll 之外：載入之外的呼叫看到的永遠是最新的磁碟內容。
+        folderFileCache.Clear();
         return result;
     }
 
@@ -1647,8 +1656,41 @@ public static class ExternalSongLibrary
             result.warnings.Add(Localize.SF("{0}：找不到選填的{1}（{2}）。", difficulty, kind, value));
     }
 
+    // ── 同一個資料夾的檔案清單快取 ──────────────────────────────────────
+    //
+    // <see cref="ResolveAsset"/> 的退路是
+    // <c>Directory.GetFiles(folder, "*", AllDirectories)</c> —— 把整個曲目資料夾
+    // 遞迴列舉一遍，而且每次都配置一個完整的 <c>string[]</c>。它是**每個資產**跑
+    // 一次：一首曲子五個難度各有譜面／音軌／鋼琴軌／曲繪，而其中兩處
+    // （<see cref="HasAsset"/>／驗證用的那兩個呼叫）只為了判斷 null 又各跑一次。
+    // 92 首算下來是數千次列舉。
+    //
+    // 實測這就是「第一次進選曲要等兩秒多」的主因：`[SelectBoot]` 報
+    // `songs=2101ms`，佔整段 `Start` 的 89.5%，而同一格的 `gc=76`、
+    // `heapDelta=+16.0MB` 正是那些 string[] 的痕跡。
+    //
+    // 快取只活在一次 <see cref="LoadAll"/> 之內（開頭和結尾各清一次），所以完全
+    // 沒有過期的問題：一次載入途中資料夾內容不會變，而載入之外的呼叫（匯入那條
+    // 路）看到的永遠是空快取。
+    private static readonly Dictionary<string, string[]> folderFileCache =
+        new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+    private static int resolveCalls;
+    private static int folderScans;
+
+    private static string[] FolderFiles(string folder)
+    {
+        if (folderFileCache.TryGetValue(folder, out string[] cached)) return cached;
+        string[] files;
+        try { files = Directory.GetFiles(folder, "*", SearchOption.AllDirectories); }
+        catch { files = System.Array.Empty<string>(); }
+        folderScans++;
+        folderFileCache[folder] = files;
+        return files;
+    }
+
     private static string ResolveAsset(string folder, string configuredPath, string[] extensions)
     {
+        resolveCalls++;
         if (string.IsNullOrWhiteSpace(configuredPath)) return null;
         string path = configuredPath.Replace('/', Path.DirectorySeparatorChar)
             .Replace('\\', Path.DirectorySeparatorChar).Trim();
@@ -1681,7 +1723,7 @@ public static class ExternalSongLibrary
                 StringComparison.OrdinalIgnoreCase))) return null;
 
         string basename = Path.GetFileName(path);
-        foreach (string file in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
+        foreach (string file in FolderFiles(folder))
         {
             if (string.Equals(Path.GetFileNameWithoutExtension(file), basename, StringComparison.OrdinalIgnoreCase) &&
                 extensions.Any(ext => string.Equals(Path.GetExtension(file), ext, StringComparison.OrdinalIgnoreCase)))

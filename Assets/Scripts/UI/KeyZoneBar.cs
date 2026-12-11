@@ -267,6 +267,7 @@ public sealed class KeyZoneBar : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("keyZoneBar");
         float step = Time.unscaledDeltaTime * StrengthLerpPerSecond;
         for (int i = 0; i < visuals.Count; i++)
         {

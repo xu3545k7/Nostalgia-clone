@@ -1825,12 +1825,6 @@ public class ParticleEffectPlayer : MonoBehaviour
         GetOrCreateHoldContactCoreMaterial();
         yield return null;
 
-        // The rune atlas is rasterised on the CPU -- 24 glyphs of 96x96, each
-        // pixel measured against every stroke. Cheap once, but not on the frame
-        // the first note lands.
-        try { RuneBurstEmitter.EnsureCreated().Prewarm(); } catch { }
-        yield return null;
-
         // Ordinary notes open a circle too, so the first bar of a chart would
         // otherwise build a dozen GameObjects mid-play. Four notes' worth is
         // enough to cover the opening chord; the pool grows from there.
@@ -1862,12 +1856,6 @@ public class ParticleEffectPlayer : MonoBehaviour
         if (core != null) into.Add(core);
         Material geometry = GetOrCreateHoldMagicGeometryMaterial();
         if (geometry != null) into.Add(geometry);
-        // Same reasoning: nothing carries the rune materials until the first
-        // non-Hold judgment, so a Renderer sweep cannot find them either.
-        if (RuneBurstEmitter.Instance != null)
-        {
-            RuneBurstEmitter.Instance.CollectWarmupMaterials(into);
-        }
     }
 
     private static Sprite LoadHoldSprite(string resourcePath)
@@ -2037,8 +2025,9 @@ public class ParticleEffectPlayer : MonoBehaviour
         // every rhythmic flash belongs at the judgment line. Passing the tail
         // length here used to stretch and move this burst up the Hold body.
         ClassicalHitAccent.Play(position, rotation, width, theme, noteHeight, 0f);
-        try { JudgmentLineGlow.GetOrCreate()?.TriggerGlow(); } catch { }
-        // 同上：帶位置的那一份。兩條路徑都叫得到，JudgmentLineWave 自己擋重複。
+        // 判定線的反應。兩條打擊路徑都叫得到，JudgmentLineWave 自己擋重複。
+        // （這裡原本也有一次 JudgmentLineGlow.TriggerGlow()，見 HitParticleManager
+        // 那邊的說明：整條線一起閃不帶資訊，已經拿掉。）
         Effects.JudgmentLineWave.Strike(position.x, laneId, note.NoteData, result);
     }
 

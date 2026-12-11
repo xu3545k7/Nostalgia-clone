@@ -1491,6 +1491,7 @@ public partial class SimpleCarouselSettings
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selSettings");
         if (settingsPanel == null || !settingsPanel.activeInHierarchy || settings == null) return;
 
         TickListScroll(pageList);

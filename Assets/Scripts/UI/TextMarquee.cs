@@ -110,6 +110,7 @@ public sealed class TextMarquee : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selMarquee");
         if (!running || inner == null) return;
 
         // 用 unscaled：暫停時這一行還是該讀得完。

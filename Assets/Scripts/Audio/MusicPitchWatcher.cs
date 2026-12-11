@@ -1,4 +1,4 @@
-using UnityEngine;
+﻿using UnityEngine;
 
 /// Attach this anywhere in the scene (e.g., same GameObject as MusicAudioManager).
 /// It bridges GameManager's speed factor to MusicAudioManager without modifying GameManager.
@@ -18,6 +18,7 @@ public class MusicPitchWatcher : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("pitchWatch");
         if (musicManager == null) return;
 
         var gm = GameManager.Instance;

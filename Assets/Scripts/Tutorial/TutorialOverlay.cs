@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -214,6 +214,7 @@ public class TutorialOverlay : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("tutorialOv");
         Conductor conductor = GameManager.Instance != null ? GameManager.Instance.Conductor : null;
         if (TutorialSession.Current == null || conductor == null || !conductor.isPlaying)
         {

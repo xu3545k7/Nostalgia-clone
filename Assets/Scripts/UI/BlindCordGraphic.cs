@@ -83,6 +83,7 @@ public sealed class BlindCordGraphic : MaskableGraphic
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selCord");
         if (tug < 0f) return;
         tug += Time.unscaledDeltaTime;
         if (tug >= TugSpan) tug = -1f;

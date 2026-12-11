@@ -809,6 +809,11 @@ public sealed class PitchEchoTrail : MonoBehaviour
 /// Draws the echoes as plain screen-space quads.  Vertex colours only, so there
 /// is no shader to resolve and nothing for the render pipeline to strip.
 /// </summary>
+// CanvasRenderer 要用屬性宣告，不能只靠建立點記得帶上它。現在的建立點（上面那個
+// new GameObject(..., typeof(CanvasRenderer), typeof(EchoGraphic))）是對的，但只要
+// 哪天有人改成 AddComponent<EchoGraphic>()，SetMesh 就會每幀丟
+// MissingComponentException，而畫面上看起來只是「這個效果沒出現」。
+[RequireComponent(typeof(CanvasRenderer))]
 internal sealed class EchoGraphic : MaskableGraphic
 {
     private Vector3[] points;

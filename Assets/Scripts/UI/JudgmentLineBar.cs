@@ -35,7 +35,7 @@ public class JudgmentLineBar : MonoBehaviour
     [Header("Bar shape")]
     [Tooltip("Depth along Z. Match your note depth (NoteSpawner.defaultNoteScale.z, ~0.5) so the bar is 'as thick as a note'.")]
     public float thickness = 1.0f;
-    [Tooltip("Border width of the hollow frame. The centre between the borders stays empty (中空).")]
+    [Tooltip("已經沒有用了：線不再是「中空的框」，而是一片照位置算亮度的光。留著只是為了不讓場景裡既有的值變成遺失欄位。")]
     public float outlineWidth = 0.08f;
     [Tooltip("Local Y lift so the bar sits just above the keyboard. Baked into the mesh (no per-frame drift).")]
     public float heightOffset = 0.05f;
@@ -65,6 +65,15 @@ public class JudgmentLineBar : MonoBehaviour
     [Tooltip("Print anchor diagnostics to the Console (throttled). Turn off once it works.")]
     public bool debugLog = false;
 
+    /// <summary>抖起來的時候整條線切幾段。</summary>
+    /// <remarks>
+    /// 要解析的最細的東西是包絡（最長的 reach 約 3.2 格鍵道 ＝ 12 個世界單位）
+    /// 和相位的落後，兩個都很粗，所以 128 段（約 0.8 單位一段）綽綽有餘。
+    /// 258 個頂點一幀，和它省下來的那六層 overdraw 比起來不算什麼。
+    /// </remarks>
+    private const int TremorSegments = 256;
+
+    private bool _tremorBuilt;
     private bool _capturedHeight;
     private float _referenceViewportY;
     private bool _capturedWorldAnchor;
@@ -74,6 +83,12 @@ public class JudgmentLineBar : MonoBehaviour
     private MeshRenderer _mr;
     private Material _mat;
     private Mesh _mesh;
+
+    // 抖的時候每一幀都要重建這張網格。**緩衝區留著重用** —— 一幀三個
+    // List 配置（514 個頂點、514 個 uv、1536 個索引）就是每一幀的垃圾。
+    private readonly List<Vector3> _rv = new List<Vector3>();
+    private readonly List<Vector2> _ru = new List<Vector2>();
+    private readonly List<int> _rt = new List<int>();
 
     void OnEnable()
     {
@@ -96,6 +111,44 @@ public class JudgmentLineBar : MonoBehaviour
     {
         using var _hp = HitchProbe.Measure("lineBar");
         PlaceNow();
+        RefreshTremor();
+    }
+
+    /// <summary>
+    /// 被打到的那一點附近往下陷一下、在那裡震幾下，然後彈回來。
+    /// </summary>
+    /// <remarks>
+    /// **動的是網格的頂點，不是 transform。** 判定、音符的落點、拍子線的收束、
+    /// 所有讀 `JudgmentLine.transform.position` 的東西（而且有很多）都必須完全
+    /// 不受影響 —— 判定線抖一下是視覺，不是規則。
+    ///
+    /// 位移統一跟 <see cref="Effects.JudgmentLineWave.TremorAt"/> 要，線上面的
+    /// 打擊特效問的是同一個，所以它們一起動。各自算一份的話，光線束會浮在
+    /// 抖動的線旁邊。
+    ///
+    /// 沒有人在抖的時候退回那一片四邊形：不要每一幀白送一個 514 頂點的上傳。
+    ///
+    /// 段數要夠密才解析得出凹陷。凹陷只有一格鍵道上下寬（全線 28 格），所以
+    /// 256 段（每格約 9.1 段）在最窄的那一側（高音，σ 0.55 格）的 ±1σ 內有
+    /// 10 個取樣點、整個看得見的凹陷有 20 幾個 —— 夠畫出一條平滑的高斯。
+    /// 原本「一條弦」那版的 128 段會把凹陷畫成一個折角。
+    /// `preview_judgment_rail.py --check` 會把這個數字和 σ 對一遍。
+    /// </remarks>
+    private void RefreshTremor()
+    {
+        if (!buildBarMesh || _mf == null) return;
+        bool wants = Effects.JudgmentLineWave.HasTremor;
+        if (!wants)
+        {
+            if (!_tremorBuilt) return;
+            _tremorBuilt = false;
+            _mf.sharedMesh = BuildRailMesh(ResolveWidth(), thickness, heightOffset,
+                transform.lossyScale);
+            return;
+        }
+        _tremorBuilt = true;
+        _mf.sharedMesh = BuildRailMesh(ResolveWidth(), thickness, heightOffset,
+            transform.lossyScale, TremorSegments);
     }
 
     /// <summary>
@@ -247,9 +300,9 @@ public class JudgmentLineBar : MonoBehaviour
         _mr.receiveShadows = false;
         _mr.lightProbeUsage = UnityEngine.Rendering.LightProbeUsage.Off;
 
-        // --- hollow frame mesh (compensated for the object's own scale so world size is correct) ---
+        // --- 一片帶 uv 的光（compensated for the object's own scale so world size is correct） ---
         float width = ResolveWidth();
-        _mf.sharedMesh = BuildFrameMesh(width, thickness, outlineWidth, heightOffset, transform.lossyScale);
+        _mf.sharedMesh = BuildRailMesh(width, thickness, heightOffset, transform.lossyScale);
 
         // --- make sure the beat-pulse driver exists on this object ---
         if (GetComponent<JudgmentLineGlow>() == null) gameObject.AddComponent<JudgmentLineGlow>();
@@ -278,46 +331,68 @@ public class JudgmentLineBar : MonoBehaviour
         return Mathf.Max(0.01f, w) + widthPadding * 2f;
     }
 
-    private Mesh BuildFrameMesh(float width, float depth, float border, float y, Vector3 lossy)
+    /// <summary>四邊形比線本身深幾倍。多出來的那一圈是留給光暈的。</summary>
+    /// <remarks>
+    /// **光暈需要地方可以淡。** 原本四邊形就是線本身的大小，所以亮度在多邊形
+    /// 邊界上從滿值直接掉到 0 —— 那一刀就是「硬」。把四邊形加深，線的可見範圍
+    /// 不變（shader 的 _PlateOuter 決定板子到哪），多出來的全部拿去淡。
+    /// </remarks>
+    private const float GlowSpan = 2.6f;
+
+    /// <summary>
+    /// 判定線＝**一片**帶 uv 的四邊形，亮度交給 shader 逐像素算。
+    /// </summary>
+    /// <remarks>
+    /// 原本是 7 片疊起來的四邊形（整條帶子 ＋ 四個邊框 ＋ 兩條內軌），而且
+    /// **一個 uv 都沒有設**，shader 又是每個像素同一個值 —— 所以那 7 片的唯一
+    /// 效果是把邊框那幾排加亮一倍。量出來：整條線在畫面上約 12 px 高，
+    /// 邊框 0.08 世界單位 ＝ 0.96 px、內軌 ＝ 0.27 px，兩個都解析不出來。
+    ///
+    /// 一片取代七片，順便省掉六層 overdraw；形狀全部在 fragment 裡算，
+    /// 每一個像素有自己的亮度，邊緣才會化開。
+    /// </remarks>
+    private Mesh BuildRailMesh(float width, float depth, float y, Vector3 lossy, int segments = 1)
     {
         if (_mesh == null) { _mesh = new Mesh { name = "JudgmentLineBarMesh" }; _mesh.hideFlags = HideFlags.DontSave; }
         _mesh.Clear();
 
+        segments = Mathf.Clamp(segments, 1, 512);
         float hw = Mathf.Max(0.001f, width) * 0.5f;
-        float hd = Mathf.Max(0.001f, depth) * 0.5f;
-        float b = Mathf.Clamp(border, 0.008f, Mathf.Min(hw, hd) * 0.48f);
+        float hd = Mathf.Max(0.001f, depth) * 0.5f * GlowSpan;
         float sx = Mathf.Abs(lossy.x) > 1e-4f ? lossy.x : 1f;
         float sy = Mathf.Abs(lossy.y) > 1e-4f ? lossy.y : 1f;
         float sz = Mathf.Abs(lossy.z) > 1e-4f ? lossy.z : 1f;
-        var vertices = new List<Vector3>(32);
-        var triangles = new List<int>(48);
 
-        void AddQuad(float x0, float x1, float z0, float z1, float lift = 0f)
+        List<Vector3> vertices = _rv; vertices.Clear();
+        List<Vector2> uvs = _ru; uvs.Clear();
+        List<int> triangles = _rt; triangles.Clear();
+
+        for (int i = 0; i <= segments; i++)
         {
-            int start = vertices.Count;
+            float u = (float)i / segments;
+            float worldX = Mathf.Lerp(-hw, hw, u);
+            // 凹陷的位移。世界 y -> 本地 y 要除掉自己的縮放（這個物件的 scale.y
+            // 是 0.02，不除的話抖動會放大 50 倍）。
+            float lift = segments > 1 ? Effects.JudgmentLineWave.TremorAt(worldX) : 0f;
             float yy = (y + lift) / sy;
-            vertices.Add(new Vector3(x0 / sx, yy, z1 / sz));
-            vertices.Add(new Vector3(x1 / sx, yy, z1 / sz));
-            vertices.Add(new Vector3(x1 / sx, yy, z0 / sz));
-            vertices.Add(new Vector3(x0 / sx, yy, z0 / sz));
-            triangles.Add(start); triangles.Add(start + 1); triangles.Add(start + 2);
-            triangles.Add(start); triangles.Add(start + 2); triangles.Add(start + 3);
+            vertices.Add(new Vector3(worldX / sx, yy,  hd / sz));
+            vertices.Add(new Vector3(worldX / sx, yy, -hd / sz));
+            uvs.Add(new Vector2(u, 1f));
+            uvs.Add(new Vector2(u, 0f));
+        }
+        for (int i = 0; i < segments; i++)
+        {
+            int a = i * 2;
+            triangles.Add(a); triangles.Add(a + 2); triangles.Add(a + 3);
+            triangles.Add(a); triangles.Add(a + 3); triangles.Add(a + 1);
         }
 
-        // One full-note-thick platinum glass band. Overlapping additive quads
-        // brighten the outer frame and the two inset rails without extra renderers.
-        AddQuad(-hw, hw, -hd, hd);
-        AddQuad(-hw, hw, hd - b, hd, 0.001f);
-        AddQuad(-hw, hw, -hd, -hd + b, 0.001f);
-        AddQuad(-hw, -hw + b, -hd, hd, 0.001f);
-        AddQuad(hw - b, hw, -hd, hd, 0.001f);
-        float rail = Mathf.Max(0.006f, b * 0.28f);
-        AddQuad(-hw + b, hw - b, hd - b - rail, hd - b, 0.002f);
-        AddQuad(-hw + b, hw - b, -hd + b, -hd + b + rail, 0.002f);
-
         _mesh.SetVertices(vertices);
+        _mesh.SetUVs(0, uvs);
         _mesh.SetTriangles(triangles, 0);
-        _mesh.RecalculateNormals();
+        // 法線只有建立的時候算一次。覆蓋層的 shader 是 unlit，抖動的那條路每一幀
+        // 重算 386 個頂點的法線是純白工。
+        if (segments <= 1) _mesh.RecalculateNormals();
         _mesh.RecalculateBounds();
         return _mesh;
     }

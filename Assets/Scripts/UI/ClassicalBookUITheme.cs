@@ -11,6 +11,7 @@ public static class ClassicalBookUITheme
 {
     private static TMP_FontAsset elegantFont;
     private static TMP_FontAsset scriptFont;
+    private static TMP_FontAsset displayFont;
     private static TMP_FontAsset traditionalCjkFont;
     private static TMP_FontAsset simplifiedCjkFont;
     private static TMP_FontAsset japaneseFont;
@@ -518,13 +519,23 @@ public static class ClassicalBookUITheme
     /// names can legitimately remain Japanese or Traditional Chinese in every UI.
     /// </summary>
     /// <summary>
-    /// The engraver's hand: a copperplate script, for things written onto the
-    /// page rather than printed on it.
+    /// 寫上去的那一支筆：展示用的書寫體，給寫在紙上、不是印在紙上的東西。
     /// </summary>
     /// <remarks>
-    /// 銅版體正是這整套介面在模仿的那種雕版印刷的手寫字，所以它不是一個裝飾性的
-    /// 選擇，是同一個年代的另一支筆。目前只有難度那一行在用：那一行說的是「這一
-    /// 份譜是哪一個難度」，像是演奏者自己在扉頁上註記的一句話。
+    /// 目前只有難度那一行在用：那一行說的是「這一份譜是哪一個難度」，像是演奏者
+    /// 自己在扉頁上註記的一句話。
+    ///
+    /// **2026-12-11 從 Pinyon Script 換成 Playball。** 使用者：「書寫體有沒有粗
+    /// 一點的」。Pinyon 是銅版體，而**細正是銅版體的定義** —— 離線把十一支書寫體
+    /// 的點數都調到 x 高相同再量著墨比例，正統的雕版體（Great Vibes 0.154、
+    /// Rouge Script 0.149、Parisienne 0.143）全部只比 Pinyon（0.118）重一點點。
+    /// 真的在原尺寸讀得到的都是維多利亞時期的**展示用**書寫體：Playball 0.294，
+    /// 是 Pinyon 的 2.5 倍。
+    ///
+    /// **加假粗體是死路。** 量過 0.412，比最粗的字型還粗，而且是壞的粗：銅版體的
+    /// 連筆細到只有主筆劃的幾分之一，SDF 等量外擴會把連筆翻好幾倍、主筆劃只多
+    /// 一點，筆勢整個平掉。要粗只能換字型，所以 <see cref="ApplyScriptFont"/>
+    /// 不加 <c>FontStyles.Bold</c>。
     ///
     /// 它沒有中文字。曲庫裡出現非拉丁的難度名時，靠 fallback 退回正文那一套 ——
     /// 退回去只是字體不統一，沒有 fallback 會是一排豆腐。
@@ -532,9 +543,9 @@ public static class ClassicalBookUITheme
     public static TMP_FontAsset GetScriptFont()
     {
         if (scriptFont != null) return scriptFont;
-        Font source = Resources.Load<Font>("Fonts & Materials/PinyonScript-Regular");
+        Font source = Resources.Load<Font>("Fonts & Materials/Playball-Regular");
         if (source == null) return null;
-        scriptFont = CreateDynamicFont(source, "Pinyon Script (Runtime)");
+        scriptFont = CreateDynamicFont(source, "Playball (Runtime)");
         if (scriptFont != null && scriptFont.fallbackFontAssetTable != null)
         {
             TMP_FontAsset body = ResolveElegantFont(null);
@@ -542,6 +553,99 @@ public static class ClassicalBookUITheme
             if (traditionalCjkFont != null) scriptFont.fallbackFontAssetTable.Add(traditionalCjkFont);
         }
         return scriptFont;
+    }
+
+    /// <summary>
+    /// 展示用的古典羅馬體：給一眼就要讀到的大字（等級數字、難度名）。
+    /// </summary>
+    /// <remarks>
+    /// **Cinzel**（羅馬碑刻體，Trajan 那一系）。2026-12-11 使用者：「字體本身可以
+    /// 使用比較正的古典字體」—— 上一版是 Luxurious Roman，Didone 那一系，粗細對比
+    /// 極大、襯線是髮絲；那個樣子的出處是十九世紀的時尚印刷，不是古典。碑刻體的
+    /// 筆劃接近等粗、字腔開、字面方正，**那才是「正的古典」**。
+    ///
+    /// 比過四個：Cinzel（碑刻）、Libre Caslon Display（英式古典）、EB Garamond
+    /// （文藝復興舊式）、Cormorant Garamond。**Cormorant 直接出局** —— 它的數字是
+    /// 舊式體（1 只有 x 高、3 要下沉），等級「13」會讀成「ɪ3」。
+    ///
+    /// **為什麼不是整套 UI 換過去。** 它是展示體，而且 Cinzel **沒有小寫**（小寫位
+    /// 置放的是小型大寫）。難度名本來就是全大寫，等級是數字，所以沒問題；拿去排
+    /// 正文就全毀了。正文仍然是 Zen Antique（<see cref="ResolveElegantFont"/>）。
+    ///
+    /// **字重走字型自己的，不靠假粗體撐。** 用的是從可變字型 instancing 出來的
+    /// 600（SemiBold），不是 Regular 再撐粗 —— 碑刻體的筆劃本來就接近等粗，假粗體
+    /// 那種「等量外擴」會把字腔一起吃掉。<see cref="DisplayBoldWeight"/> 仍然留著
+    /// 一點（0.30），因為難度牌上的字只有十幾點，不補一點在 SDF 裡會虛。離線量過
+    /// （<c>tools/ribbon_offline</c> 的 <c>RIBBON_STROKE</c>，單位是 62pt 的等級
+    /// 數字上外擴幾像素）：2 剛好。
+    ///
+    /// 它沒有中文字，所以 fallback 一定要接：先退正文那一套、再退宋體。少了這一行，
+    /// 日文難度名會印成一排豆腐（同 <see cref="GetScriptFont"/>）。
+    /// </remarks>
+    public static TMP_FontAsset GetDisplayRomanFont()
+    {
+        if (displayFont != null) return displayFont;
+        Font source = Resources.Load<Font>("Fonts & Materials/Cinzel-SemiBold");
+        if (source == null) return null;
+        displayFont = CreateDynamicFont(source, "Cinzel (Runtime)",
+            DisplayBoldWeight);
+        if (displayFont != null && displayFont.fallbackFontAssetTable != null)
+        {
+            TMP_FontAsset body = ResolveElegantFont(null);
+            if (body != null) displayFont.fallbackFontAssetTable.Add(body);
+            if (traditionalCjkFont != null) displayFont.fallbackFontAssetTable.Add(traditionalCjkFont);
+        }
+        return displayFont;
+    }
+
+    /// <summary>
+    /// 把這一行排成展示用的羅馬體；整行有中日韓字的時候退回那個語言的字面。
+    /// </summary>
+    /// <remarks>
+    /// 分支和 <see cref="ApplyContentFont"/> 一樣（按**內容**挑、不是按介面語言）：
+    /// 難度名是譜面自己寫的字。差別只在拉丁那一支指向展示體。
+    ///
+    /// 不靠 fallback 處理整行中文：fallback 是**逐字**退的，一行「狂 MASTER」會變成
+    /// 宋體的狂配羅馬體的 MASTER，兩套字並排。整行判斷才會是一套。
+    /// </remarks>
+    public static void ApplyDisplayFont(TextMeshProUGUI text)
+    {
+        if (text == null) return;
+        TMP_FontAsset resolved = GetDisplayRomanFont() ?? ResolveElegantFont(text.font);
+        if (ContainsKorean(text.text))
+            resolved = koreanFont != null ? koreanFont : resolved;
+        else if (ContainsJapanese(text.text))
+            resolved = japaneseFont != null ? japaneseFont : resolved;
+        else if (ContainsCjk(text.text))
+            resolved = traditionalCjkFont != null ? traditionalCjkFont
+                : simplifiedCjkFont != null ? simplifiedCjkFont : resolved;
+        if (resolved != null) text.font = resolved;
+    }
+
+    /// <summary>
+    /// 把這一行排成銅版書寫體；整行有中日韓字的時候退回那個語言的字面。
+    /// </summary>
+    /// <remarks>
+    /// 分支和 <see cref="ApplyDisplayFont"/> 一模一樣（按**內容**挑、不是按介面
+    /// 語言），差別只在拉丁那一支指向 <see cref="GetScriptFont"/>。
+    ///
+    /// **不要在這一行上加 <c>FontStyles.Bold</c>。** 假粗體是把 SDF 等量外擴，
+    /// 而書寫體的連筆細到只有主筆劃的幾分之一，等量外擴會把細的那一段翻好幾倍、
+    /// 粗的只多一點，整個字的筆勢就平掉了。要粗是換字型，不是撐粗
+    /// （量過的數字見 <see cref="GetScriptFont"/>）。
+    /// </remarks>
+    public static void ApplyScriptFont(TextMeshProUGUI text)
+    {
+        if (text == null) return;
+        TMP_FontAsset resolved = GetScriptFont() ?? ResolveElegantFont(text.font);
+        if (ContainsKorean(text.text))
+            resolved = koreanFont != null ? koreanFont : resolved;
+        else if (ContainsJapanese(text.text))
+            resolved = japaneseFont != null ? japaneseFont : resolved;
+        else if (ContainsCjk(text.text))
+            resolved = traditionalCjkFont != null ? traditionalCjkFont
+                : simplifiedCjkFont != null ? simplifiedCjkFont : resolved;
+        if (resolved != null) text.font = resolved;
     }
 
     public static void ApplyContentFont(TextMeshProUGUI text)
@@ -775,7 +879,15 @@ public static class ClassicalBookUITheme
     /// </remarks>
     private const float FauxBoldWeight = 0.42f;
 
-    private static TMP_FontAsset CreateDynamicFont(Font source, string assetName)
+    /// <summary>
+    /// 展示用羅馬體的假粗體量。比 <see cref="FauxBoldWeight"/> 低：字重本來就由
+    /// 字型檔自己帶（Cinzel 600），這裡只補小字在 SDF 裡會虛掉的那一點點。
+    /// 理由見 <see cref="GetDisplayRomanFont"/>。
+    /// </summary>
+    private const float DisplayBoldWeight = 0.30f;
+
+    private static TMP_FontAsset CreateDynamicFont(Font source, string assetName,
+        float boldWeight = FauxBoldWeight)
     {
         if (source == null) return null;
         TMP_FontAsset asset = TMP_FontAsset.CreateFontAsset(source);
@@ -783,7 +895,7 @@ public static class ClassicalBookUITheme
         asset.name = assetName;
         asset.atlasPopulationMode = AtlasPopulationMode.Dynamic;
         asset.isMultiAtlasTexturesEnabled = true;
-        asset.boldStyle = FauxBoldWeight;
+        asset.boldStyle = boldWeight;
         return asset;
     }
 
@@ -1724,6 +1836,7 @@ public static class ClassicalBookUITheme
 }
 
 [AddComponentMenu("UI/Classical Arrow Graphic")]
+[RequireComponent(typeof(CanvasRenderer))]
 public sealed class ClassicalArrowGraphic : MaskableGraphic
 {
     /// <summary>箭頭指哪一邊。</summary>

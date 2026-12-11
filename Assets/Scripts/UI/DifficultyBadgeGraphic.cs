@@ -2,7 +2,7 @@ using UnityEngine;
 using UnityEngine.UI;
 
 /// <summary>
-/// 遊玩畫面上的難度牌：整塊都是該難度的顏色，上亮下暗的漸層，四角收圓。
+/// 遊玩畫面上的難度牌：一段躺著的棉緞帶，整條都是該難度的顏色。
 /// </summary>
 /// <remarks>
 /// **為什麼整塊上色，而不是只把字染成難度色。** 這一塊要在一眼掃過去的時候就答完
@@ -10,26 +10,43 @@ using UnityEngine.UI;
 /// 裡還讀得到。字本身改成白的，讓顏色只由底板負責：兩個都帶色的話，深色難度（紅、
 /// 紫）上的同色字會糊掉。
 ///
-/// **為什麼是漸層不是平色。** 平色的方塊是一個 UI 元件；有上下明暗的方塊是一塊做出
-/// 來的牌子。這個畫面上其他東西（紙卡、簾幕、木條）都有明暗，只有它平的話它會讀成
-/// 貼上去的。
+/// **為什麼是緞帶而不是圓角牌。** 選曲畫面的等級是一條書籤緞帶
+/// （<see cref="SongLevelRibbon"/>），這一塊講的是同一件事（這一份譜是哪一階、幾級），
+/// 所以要是同一種東西。原本兩邊顏色早就共用同一份配色了，但材質不是 —— 一邊圓身
+/// 的布、一邊圓角的塑膠牌，顏色對得上也不會看成一家。形狀和明暗現在全部走
+/// <see cref="RibbonMesh"/>，調一次兩邊一起動。
 ///
-/// **為什麼圓角用逐條橫帶而不是九宮格。** 牌的尺寸會隨等級位數變（一位數和兩位數不
-/// 一樣寬），九宮格要一張貼圖而且圓角半徑固定；逐條算 inset 的話半徑是個常數，任何
-/// 尺寸都對，而且漸層順便在同一個迴圈裡做完。
+/// **為什麼本色還是要壓一點。** 高光已經改成加上去的燈光而不是本色的倍率
+/// （<c>RibbonMesh.Sheen</c>），所以舊的理由（亮的難度色乘到 1.24 會撞頂被夾成
+/// 一片死白）不再成立，壓暗兩成也就太多了 —— 那讓整塊牌比它代表的那個難度色暗一
+/// 階。現在只壓一成：帶身要留在光澤底下，不然那片光澤沒有東西可以凸。
+///
+/// **為什麼燕尾要自己開。** 考場那一排的徽章只有 74×32，V 口在那個尺寸上會把中間
+/// 的字咬掉，而且一個被壓到剩兩三單位的 V 口看起來只是末端髒了一塊
+/// （同 [[plate-slice-minimum]]）。所以燕尾是 <see cref="Tail"/> 明講才有，不是看尺寸
+/// 猜 —— 猜錯的那一邊會悄悄變醜，而不會報錯。
 /// </remarks>
 [RequireComponent(typeof(CanvasRenderer))]
 public sealed class DifficultyBadgeGraphic : MaskableGraphic
 {
-    /// <summary>四角的圓半徑。</summary>
-    private const float Radius = 10f;
+    /// <summary>燕尾段有多長。</summary>
+    private const float TailDepth = 26f;
+    /// <summary>V 口咬進來多深。</summary>
+    private const float Notch = 17f;
+    /// <summary>左緣折入的那一道暗有多深。</summary>
+    private const float FoldDepth = 10f;
+    /// <summary>滾邊寬度。和緞帶同一個值。</summary>
+    private const float EdgeWidth = 2.0f;
+    /// <summary>投影往右下偏多少。</summary>
+    private const float Shadow = 3f;
 
-    /// <summary>橫帶數。圓角是靠這個解析出來的，太少會變成階梯。</summary>
-    private const int Strips = 28;
+    /// <summary>本色要壓暗多少，高光才凸得出來。見備註。</summary>
+    private const float FaceGain = 0.90f;
 
     [SerializeField] private Color ink = new Color(0.78f, 0.22f, 0.24f, 1f);
+    [SerializeField] private bool tail;
 
-    /// <summary>這一階難度的顏色。整塊牌由它決定。</summary>
+    /// <summary>這一階難度的顏色。整條帶子由它決定。</summary>
     public Color Ink
     {
         get => ink;
@@ -41,72 +58,52 @@ public sealed class DifficultyBadgeGraphic : MaskableGraphic
         }
     }
 
+    /// <summary>
+    /// 右端要不要開燕尾。預設不開。
+    /// </summary>
+    /// <remarks>
+    /// 開了就要留出 <see cref="TailDepth"/> 的空間，不然字會被 V 口咬到。
+    /// 遊玩畫面那張資訊卡上的牌是開著的（它的寬度為此留了位置）。
+    /// </remarks>
+    public bool Tail
+    {
+        get => tail;
+        set
+        {
+            if (tail == value) return;
+            tail = value;
+            SetVerticesDirty();
+        }
+    }
+
     protected override void OnPopulateMesh(VertexHelper vh)
     {
         vh.Clear();
         Rect r = rectTransform.rect;
         if (r.width < 8f || r.height < 8f) return;
 
-        float radius = Mathf.Min(Radius, Mathf.Min(r.width, r.height) * 0.5f);
-        // 上亮下暗。往白的方向提亮而不是加飽和度：紅和紫再飽和就只會更黑。
-        Color top = Color.Lerp(ink, Color.white, 0.30f);
-        Color bottom = new Color(ink.r * 0.52f, ink.g * 0.52f, ink.b * 0.52f, ink.a);
-
-        for (int i = 0; i < Strips; i++)
+        RibbonMesh.Build(vh, r, new RibbonMesh.Silk
         {
-            float t0 = i / (float)Strips;
-            float t1 = (i + 1f) / Strips;
-            float y0 = Mathf.Lerp(r.yMax, r.yMin, t0);
-            float y1 = Mathf.Lerp(r.yMax, r.yMin, t1);
-            float in0 = Inset(y0, r, radius);
-            float in1 = Inset(y1, r, radius);
-            Color c0 = Color.Lerp(top, bottom, t0);
-            Color c1 = Color.Lerp(top, bottom, t1);
-
-            Quad(vh,
-                new Vector2(r.xMin + in0, y0), new Vector2(r.xMax - in0, y0),
-                new Vector2(r.xMax - in1, y1), new Vector2(r.xMin + in1, y1),
-                c0, c0, c1, c1);
-        }
-
-        // 上緣一道受光：牌子的上面是朝著燈的那一面。
-        Color sheen = Color.Lerp(top, Color.white, 0.34f);
-        Color gone = sheen; gone.a = 0f;
-        float lip = Mathf.Min(r.height * 0.18f, 7f);
-        float inTop = Inset(r.yMax, r, radius);
-        float inLip = Inset(r.yMax - lip, r, radius);
-        Quad(vh,
-            new Vector2(r.xMin + inTop, r.yMax), new Vector2(r.xMax - inTop, r.yMax),
-            new Vector2(r.xMax - inLip, r.yMax - lip), new Vector2(r.xMin + inLip, r.yMax - lip),
-            sheen, sheen, gone, gone);
+            // 躺著的緞帶：左端是「接上去」的那一頭，右端收尾。
+            flow = RibbonMesh.Flow.Right,
+            head = RibbonMesh.End.Fold,
+            tail = tail ? RibbonMesh.End.Notch : RibbonMesh.End.Flat,
+            tailDepth = TailDepth,
+            notch = Notch,
+            foldDepth = FoldDepth,
+            edgeWidth = EdgeWidth,
+            shadow = Shadow,
+            face = Scale(ink, FaceGain),
+            // 滾邊比帶身亮 ＝ 一條緞面的繩。緞帶那邊的本色是 Face()（很深的）、
+            // 滾邊是 Dim()（亮的），關係一樣，所以兩邊讀起來是同一種鑲邊。
+            edge = Color.Lerp(ink, Color.white, 0.42f),
+            tint = ink,
+        });
     }
 
-    /// <summary>這一條橫帶的左右各要縮進多少，四角才是圓的。</summary>
-    private static float Inset(float y, Rect r, float radius)
+    private static Color Scale(Color colour, float k)
     {
-        if (radius <= 0f) return 0f;
-        float d = Mathf.Min(r.yMax - y, y - r.yMin);
-        if (d >= radius) return 0f;
-        return radius - Mathf.Sqrt(Mathf.Max(0f, radius * radius - (radius - d) * (radius - d)));
-    }
-
-    private static void Quad(VertexHelper vh, Vector2 p0, Vector2 p1, Vector2 p2, Vector2 p3,
-        Color c0, Color c1, Color c2, Color c3)
-    {
-        int at = vh.currentVertCount;
-        Add(vh, p0, c0);
-        Add(vh, p1, c1);
-        Add(vh, p2, c2);
-        Add(vh, p3, c3);
-        vh.AddTriangle(at, at + 1, at + 2);
-        vh.AddTriangle(at + 2, at + 3, at);
-    }
-
-    private static void Add(VertexHelper vh, Vector2 position, Color colour)
-    {
-        UIVertex vertex = UIVertex.simpleVert;
-        vertex.position = position;
-        vertex.color = colour;
-        vh.AddVert(vertex);
+        return new Color(Mathf.Clamp01(colour.r * k), Mathf.Clamp01(colour.g * k),
+            Mathf.Clamp01(colour.b * k), colour.a);
     }
 }

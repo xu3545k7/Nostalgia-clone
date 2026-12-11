@@ -388,14 +388,13 @@ public class HitParticleManager : MonoBehaviour
         system.Play(true);
         StartCoroutine(ReturnWhenFinished(system));
 
-        try
-        {
-            JudgmentLineGlow.GetOrCreate()?.TriggerGlow();
-        }
-        catch { }
-
-        // 判定線在**被打到的那一格**掀一道波。上面那個 TriggerGlow 照舊（整條
-        // 一起亮、不帶位置），兩個同時在才比得出「有位置的反應」差多少。
+        // 判定線照**彈了什麼**反應：擊鍵掀一束光線、長押把線舉起來撐著、
+        // 斷奏插一根針、滑奏整排倒著掃過去。
+        //
+        // 這裡原本還有一行 `JudgmentLineGlow.GetOrCreate()?.TriggerGlow()`
+        // ——整條線一起亮、不帶鍵道參數。它是留著和有位置的那一份對照用的，
+        // 結論已經有了：一個每次都一樣的反應不帶資訊，而它又夠亮
+        //（shader 的 _PulseStrength 3.5），所以讀起來就是廉價的閃爍。拿掉。
         Effects.JudgmentLineWave.Strike(spawnPos.x, laneId,
             note != null ? note.NoteData : null, result);
 
