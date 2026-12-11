@@ -11,7 +11,6 @@ public sealed class SongSelectionAtmosphere : MonoBehaviour
     private SelectionScoreGraphic score;
     private SelectionHallLightGraphic hallLight;
     private SelectionSpotlightGraphic spotlight;
-    private SelectionSmokeGraphic smoke;
     private SelectionDustGraphic dust;
     private RectTransform atmosphereRoot;
     private RectTransform valanceRoot;
@@ -98,8 +97,9 @@ public sealed class SongSelectionAtmosphere : MonoBehaviour
         score = AddLayer<SelectionScoreGraphic>(root, "DriftingScore");
         hallLight = AddLayer<SelectionHallLightGraphic>(root, "HallLight");
         spotlight = AddLayer<SelectionSpotlightGraphic>(root, "DifficultySpotlight");
-        smoke = AddLayer<SelectionSmokeGraphic>(root, "GildedSmoke");
-
+        // 金煙那一層（SelectionSmokeGraphic，4800 顆微粒）拿掉了：實測它一個人
+        // 吃掉選曲畫面 C# 的一半以上（[SlowFrames] selSmokeMesh=3.20、selSmoke=2.68，
+        // 全部 cs 10.1ms），而現在的設計不需要它。
         dust = AddLayer<SelectionDustGraphic>(root, "FloatingDust");
     }
 
@@ -290,13 +290,24 @@ public sealed class SongSelectionAtmosphere : MonoBehaviour
             }
             ApplyColour();
         }
-        if (score != null) score.Advance(Time.unscaledDeltaTime);
-        if (hallLight != null) hallLight.Advance(Time.unscaledDeltaTime);
-        if (smoke != null) smoke.Advance(Time.unscaledDeltaTime);
+        // 這三層每一幀都重建自己的網格，而選曲畫面的 4.2ms C# 裡有 3.8ms 完全沒
+        // 有歸屬 —— 遊玩路徑上的 51 個探針一個都不在這條路上。各自一個區段，
+        // 下一次 [SlowFrames] 就會說出是哪一層。
+        if (score != null)
+        {
+            using var _hpScore = HitchProbe.Measure("selScore");
+            score.Advance(Time.unscaledDeltaTime);
+        }
+        if (hallLight != null)
+        {
+            using var _hpLight = HitchProbe.Measure("selLight");
+            hallLight.Advance(Time.unscaledDeltaTime);
+        }
     }
 
     private void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("selFit");
         // SelectionPanel is intentionally constrained to a square by an
         // AspectRatioFitter. The backdrop is its child so it follows panel
         // visibility, but its rect must follow the root canvas instead.
@@ -332,7 +343,6 @@ public sealed class SongSelectionAtmosphere : MonoBehaviour
     {
         if (score != null) score.Tint = currentColour;
         if (hallLight != null) hallLight.Tint = currentColour;
-        if (smoke != null) smoke.Tint = currentColour;
         if (spotlight != null) spotlight.Tint = currentColour;
         if (dust != null) dust.Tint = currentColour;
     }
@@ -560,9 +570,8 @@ internal sealed class SelectionHallLightGraphic : MaskableGraphic
     public void Advance(float deltaTime)
     {
         time += deltaTime;
+        // 只標記不自己建：手動 UpdateGeometry 不會讓佇列那一次跳過，只是多做一次。
         SetVerticesDirty();
-        // 和譜紙同一個理由：這個專案的 canvas 重建佇列不可靠，當場建才會動。
-        if (isActiveAndEnabled) UpdateGeometry();
     }
 
     protected override void OnPopulateMesh(VertexHelper vh)
@@ -697,290 +706,6 @@ internal sealed class SelectionHallLightGraphic : MaskableGraphic
     }
 }
 
-/// <summary>
-/// Gold smoke made of drifting motes: every mote is a soft glow, carried by a
-/// slowly turning vortex field, so the clouds stretch into curls on their own.
-/// </summary>
-/// <remarks>
-/// This was a strip through the same field, which reads as a drawn line no
-/// matter how thin it gets -- a line has an edge, and smoke does not.  Motes
-/// give it back: each one is a two-ring falloff (bright core, wide faint halo),
-/// so where they pile up the image thickens instead of getting a harder edge.
-///
-/// The structure comes from the motion, not from the placement.  Motes are born
-/// in tight puffs; the vortex kernel is divergence-free, so the field preserves
-/// area while it shears -- a compact puff is drawn out into a filament and
-/// wrapped around a vortex, which is how real smoke gets its striations.  They
-/// are integrated frame to frame rather than re-traced, so what you see is the
-/// accumulated history of the flow.
-/// </remarks>
-[RequireComponent(typeof(CanvasRenderer))]
-internal sealed class SelectionSmokeGraphic : MaskableGraphic
-{
-    private const int Motes = 4800;
-    private const int Puffs = 12;
-    private const int Vortices = 5;
-    private const int GlowResolution = 64;
-
-    [Tooltip("煙的顏色。金色為主，難度色只摻一點。")]
-    [SerializeField] private Color smokeColour = new Color(0.95f, 0.82f, 0.5f, 1f);
-    [SerializeField, Range(0f, 1f)] private float difficultyBlend = 0.12f;
-    [Tooltip("一顆微粒的半寬，佔畫面高的比例。長度由這個乘上拉伸倍率。")]
-    [SerializeField, Range(0.001f, 0.05f)] private float moteRadius = 0.0038f;
-    [Tooltip("剛生出來時的長寬比。越大越像絲，越小越像點。")]
-    [SerializeField, Range(1f, 12f)] private float streakAspect = 2.2f;
-    [Tooltip("核心的亮度。外圈永遠淡出到 0。")]
-    [SerializeField, Range(0f, 0.5f)] private float opacity = 0.08f;
-    [Tooltip("飄動的快慢，佔畫面高的比例／秒。")]
-    [SerializeField, Range(0.01f, 0.4f)] private float driftSpeed = 0.08f;
-    [Tooltip("整團打轉的快慢。")]
-    [SerializeField, Range(0.05f, 1f)] private float churnSpeed = 0.22f;
-    [Tooltip("一顆微粒活多久（秒）。夠久才被剪出絲狀結構。")]
-    [SerializeField, Range(2f, 40f)] private float moteLifetime = 9f;
-
-    private readonly Vector2[] position = new Vector2[Motes];
-    private readonly float[] age = new float[Motes];
-    private readonly float[] lifetime = new float[Motes];
-    private readonly float[] scale = new float[Motes];
-    private readonly Vector2[] heading = new Vector2[Motes];
-    private readonly Vector2[] vortexCentre = new Vector2[Vortices];
-    private readonly float[] vortexStrength = new float[Vortices];
-
-    private static Texture2D glowTexture;
-
-    private System.Random rng;
-    private Color tint = Color.white;
-    private float time;
-    private bool seeded;
-
-    /// <summary>
-    /// The falloff lives in a generated sprite rather than in the mesh.
-    /// </summary>
-    /// <remarks>
-    /// A mote used to be a triangle fan, which cost thirteen vertices to
-    /// approximate a circle badly.  One textured quad costs four and gives a
-    /// smooth radial profile for free, so the budget buys motes instead of
-    /// segments -- which is the whole difference between a scattering of dots
-    /// and something that reads as smoke.
-    /// </remarks>
-    public override Texture mainTexture => EnsureGlowTexture();
-
-    public Color Tint
-    {
-        get => tint;
-        set
-        {
-            if (tint == value) return;      // 同色就不要重建網格
-            tint = value;
-            SetVerticesDirty();
-        }
-    }
-
-    /// <summary>Carries every mote one step along the field.</summary>
-    public void Advance(float deltaTime)
-    {
-        Rect r = rectTransform.rect;
-        if (r.width <= 1f || r.height <= 1f) return;
-
-        time += deltaTime * churnSpeed;
-        UpdateField(r);
-
-        if (rng == null) rng = new System.Random(20260906);
-        if (!seeded)
-        {
-            for (int i = 0; i < Motes; i++)
-            {
-                Spawn(i, r);
-                // 第一批的年齡打散，否則整片會同時淡出再同時淡入。
-                age[i] = (float)rng.NextDouble() * lifetime[i];
-            }
-            seeded = true;
-        }
-
-        float speed = r.height * driftSpeed;
-        float core = r.height * 0.13f;
-        float margin = r.height * 0.12f;
-        for (int i = 0; i < Motes; i++)
-        {
-            age[i] += deltaTime;
-            Vector2 velocity = Flow(position[i], core, speed);
-            position[i] += velocity * deltaTime;
-            // 微粒是沿著自己的流向拉長的，所以方向要留下來給繪製用。
-            if (velocity.sqrMagnitude > 1e-4f) heading[i] = velocity.normalized;
-
-            bool gone = age[i] >= lifetime[i]
-                || position[i].x < r.xMin - margin || position[i].x > r.xMax + margin
-                || position[i].y < r.yMin - margin || position[i].y > r.yMax + margin;
-            if (gone) Spawn(i, r);
-        }
-
-        SetVerticesDirty();
-        // 和譜紙同一個理由：這個專案的 canvas 重建佇列不可靠，當場建才會動。
-        if (isActiveAndEnabled) UpdateGeometry();
-    }
-
-    /// <summary>Puts a mote back into one of the puffs, tightly.</summary>
-    private void Spawn(int index, Rect r)
-    {
-        int puff = index % Puffs;
-        float phase = Wobble(puff, 17) * 6.283f;
-        Vector2 centre = new Vector2(
-            Mathf.Sin(time * (0.13f + 0.04f * puff) + phase) * r.width * 0.42f,
-            Mathf.Cos(time * (0.11f + 0.03f * puff) + phase * 1.6f) * r.height * 0.42f);
-
-        // 生得緊，才有東西可以被剪開。散著生就只是一片均勻的雜訊。
-        float angle = (float)rng.NextDouble() * 6.283f;
-        // 生得很緊。一顆密實的結被剪開才會變成絲；生得鬆就只是一片雜訊。
-        float radius = Mathf.Sqrt((float)rng.NextDouble()) * r.height * 0.007f;
-        position[index] = centre + new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * radius;
-        heading[index] = Vector2.up;
-        age[index] = 0f;
-        lifetime[index] = moteLifetime * (0.6f + (float)rng.NextDouble() * 0.8f);
-        scale[index] = 0.55f + (float)rng.NextDouble() * 0.9f;
-    }
-
-    /// <summary>The vortices wander and change sign, so the curls never settle.</summary>
-    private void UpdateField(Rect r)
-    {
-        for (int v = 0; v < Vortices; v++)
-        {
-            float ax = 0.31f + Wobble(v, 3) * 0.5f;
-            float ay = 0.27f + Wobble(v, 9) * 0.45f;
-            float phase = Wobble(v, 17) * 6.283f;
-            vortexCentre[v] = new Vector2(
-                Mathf.Sin(time * (0.21f + 0.07f * v) + phase) * r.width * ax * 0.5f,
-                Mathf.Cos(time * (0.17f + 0.05f * v) + phase * 1.7f) * r.height * ay * 0.5f);
-            vortexStrength[v] = (Wobble(v, 23) > 0.5f ? 1f : -1f)
-                * (0.55f + Wobble(v, 29) * 0.75f)
-                * Mathf.Sin(time * 0.13f + phase);
-        }
-    }
-
-    /// <summary>
-    /// Velocity at a point: every vortex contributes a circulation that falls off
-    /// with distance, softened by a core radius so the centre does not blow up.
-    /// </summary>
-    private Vector2 Flow(Vector2 at, float core, float speed)
-    {
-        Vector2 velocity = Vector2.zero;
-        float coreSquared = core * core;
-        for (int v = 0; v < Vortices; v++)
-        {
-            Vector2 offset = at - vortexCentre[v];
-            float falloff = vortexStrength[v] / (offset.sqrMagnitude + coreSquared);
-            velocity.x += -offset.y * falloff;
-            velocity.y += offset.x * falloff;
-        }
-
-        // 一點點的上飄，讓煙有方向感；再加一道很淺的波紋當細節。
-        velocity = velocity * core + new Vector2(0f, 0.3f);
-        velocity.x += Mathf.Sin(at.y * 0.017f + time * 0.6f) * 0.16f;
-        velocity.y += Mathf.Sin(at.x * 0.014f - time * 0.5f) * 0.12f;
-        return Vector2.ClampMagnitude(velocity, 1.6f) * speed;
-    }
-
-    protected override void OnPopulateMesh(VertexHelper vh)
-    {
-        vh.Clear();
-        Rect r = rectTransform.rect;
-        if (r.width <= 1f || r.height <= 1f || !seeded) return;
-
-        Color gold = Color.Lerp(smokeColour, tint, difficultyBlend);
-        float radius = r.height * moteRadius;
-
-        for (int i = 0; i < Motes; i++)
-        {
-            float life = lifetime[i] > 0.01f ? age[i] / lifetime[i] : 1f;
-            if (life >= 1f) continue;
-
-            // 密的時候亮，散掉就收乾淨 —— 對稱的淡進淡出會把攤平的尾巴留在畫面上，
-            // 那正是看起來鬆散的原因。這裡改成短暫淡入、然後三次方掉到零。
-            float rise = Mathf.Clamp01(life * 8f);
-            float decay = 1f - life;
-            float alpha = opacity * rise * decay * decay * decay;
-            if (alpha <= 0.0015f) continue;
-
-            // 越活越長、越活越細，就是一團煙被剪開的樣子。
-            float half = radius * scale[i];
-            Vector2 along = heading[i] * (half * (streakAspect + life * 5.5f));
-            Vector2 across = new Vector2(-heading[i].y, heading[i].x) * (half / (1f + life * 1.2f));
-            AddGlow(vh, position[i], along, across, gold, alpha);
-        }
-    }
-
-    /// <summary>
-    /// One mote: a single quad carrying the glow sprite, stretched along the
-    /// flow so it reads as a strand rather than as a dot.
-    /// </summary>
-    private static void AddGlow(VertexHelper vh, Vector2 centre, Vector2 along, Vector2 across,
-        Color gold, float alpha)
-    {
-        Color ink = new Color(gold.r, gold.g, gold.b, alpha);
-        int first = vh.currentVertCount;
-        AddVertex(vh, centre - along - across, new Vector2(0f, 0f), ink);
-        AddVertex(vh, centre - along + across, new Vector2(0f, 1f), ink);
-        AddVertex(vh, centre + along + across, new Vector2(1f, 1f), ink);
-        AddVertex(vh, centre + along - across, new Vector2(1f, 0f), ink);
-        vh.AddTriangle(first, first + 1, first + 2);
-        vh.AddTriangle(first + 2, first + 3, first);
-    }
-
-    /// <summary>
-    /// A tight bright core sitting inside a much wider halo: the sum of a soft
-    /// cubic falloff and a very sharp one.  A single falloff either reads as a
-    /// hard dot or as a formless blur; the pair is what glows.
-    /// </summary>
-    private static Texture2D EnsureGlowTexture()
-    {
-        if (glowTexture != null) return glowTexture;
-
-        var texture = new Texture2D(GlowResolution, GlowResolution, TextureFormat.RGBA32, false)
-        {
-            name = "SelectionSmokeGlow",
-            hideFlags = HideFlags.HideAndDontSave,
-            wrapMode = TextureWrapMode.Clamp,
-            filterMode = FilterMode.Bilinear,
-        };
-
-        var pixels = new Color32[GlowResolution * GlowResolution];
-        float centre = (GlowResolution - 1) * 0.5f;
-        for (int y = 0; y < GlowResolution; y++)
-        {
-            for (int x = 0; x < GlowResolution; x++)
-            {
-                float dx = (x - centre) / centre;
-                float dy = (y - centre) / centre;
-                float distance = Mathf.Sqrt(dx * dx + dy * dy);
-                float falloff = Mathf.Clamp01(1f - distance);
-                float halo = falloff * falloff * falloff;
-                float core = Mathf.Pow(falloff, 11f);
-                byte a = (byte)Mathf.RoundToInt(Mathf.Clamp01(halo * 0.7f + core * 0.55f) * 255f);
-                pixels[y * GlowResolution + x] = new Color32(255, 255, 255, a);
-            }
-        }
-
-        texture.SetPixels32(pixels);
-        texture.Apply(false, false);
-        glowTexture = texture;
-        return glowTexture;
-    }
-
-    private static float Wobble(int index, int salt)
-    {
-        float v = Mathf.Sin((index + 1) * 12.9898f + salt * 78.233f) * 43758.5453f;
-        return v - Mathf.Floor(v);
-    }
-
-    private static void AddVertex(VertexHelper vh, Vector2 position, Vector2 uv, Color colour)
-    {
-        UIVertex vertex = UIVertex.simpleVert;
-        vertex.position = position;
-        vertex.uv0 = uv;
-        vertex.color = colour;
-        vh.AddVert(vertex);
-    }
-}
-
 [RequireComponent(typeof(CanvasRenderer))]
 internal sealed class SelectionDustGraphic : MaskableGraphic
 {
@@ -1041,6 +766,7 @@ internal sealed class SelectionDustGraphic : MaskableGraphic
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selDust");
         Initialize();
         float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
         elapsed += dt;
@@ -1142,9 +868,8 @@ internal sealed class SelectionScoreGraphic : MaskableGraphic
     public void Advance(float deltaTime)
     {
         offset += driftPixelsPerSecond * deltaTime;
+        // 只標記不自己建：手動 UpdateGeometry 不會讓佇列那一次跳過，只是多做一次。
         SetVerticesDirty();
-        // 這個專案的 canvas 重建佇列不可靠，當場建才保證每幀都動。
-        if (isActiveAndEnabled) UpdateGeometry();
     }
 
     protected override void OnPopulateMesh(VertexHelper vh)

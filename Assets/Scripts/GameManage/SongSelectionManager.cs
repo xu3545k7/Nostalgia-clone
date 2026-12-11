@@ -177,7 +177,47 @@ public class SongSelectionManager : MonoBehaviour
         public string difficultyName;
         public int difficultyLevel;
         public string author;
-        public Sprite coverSprite;
+
+        private Sprite _coverSprite;
+        private bool _coverResolved;
+
+        /// <summary>
+        /// 曲繪。**第一次被讀到才去載。**
+        /// </summary>
+        /// <remarks>
+        /// 原本是在建曲目清單的時候就載好 —— 而那表示開遊戲時把**每一首**的曲繪
+        /// 都解碼並上傳一次，轉盤上卻只看得到三張。
+        ///
+        /// 實測（建置版，84 首）：`[SelectBoot]` 報 `songs=2101ms`，佔整段
+        /// `SongSelectionManager.Start` 的 89.5%，而同一格是 `gc=76`、
+        /// `heapDelta=+16.0MB` —— 84 張 × 約 100KB 的 byte[] 正好是那個量級。
+        /// `LoadCoverSprite` 一張要做 `File.ReadAllBytes` ＋ `Texture2D.LoadImage`
+        /// （連 mipmap 一起產生）＋ `Sprite.Create`。
+        ///
+        /// 改成延遲之後，八個讀取點一個都不用動（`PracticeRoomScreen` 本來就假設
+        /// 「不一定已經有了」），而 `LoadCoverSprite` 自己有 `_spriteCache`，所以
+        /// 同一張只會真的載一次。
+        ///
+        /// 代價：捲到一首沒看過的曲子時，那一張的解碼落在當下那一格（約 20ms）。
+        /// 要再進一步就是預取相鄰那幾首，但那要先量過捲動時的實際幀時間。
+        /// </remarks>
+        public Sprite coverSprite
+        {
+            get
+            {
+                if (_coverResolved) return _coverSprite;
+                _coverResolved = true;
+                SongSelectionManager owner = Instance;
+                if (owner != null)
+                    _coverSprite = owner.LoadCoverSprite(coverResourcePath, displayName);
+                return _coverSprite;
+            }
+            set
+            {
+                _coverSprite = value;
+                _coverResolved = true;
+            }
+        }
         public string videoPath; // 新增 videoPath 屬性
         public float videoStartTimeSec; // optional offset (秒)
         // All difficulty variants for this song (primary is this option)
@@ -516,12 +556,37 @@ public class SongSelectionManager : MonoBehaviour
             centerSlot.root = songButtonContainer;
         }
 
+        // ── 啟動計時 ─────────────────────────────────────────────────────
+        //
+        // 建置版實測：進選曲畫面的那一格是 **2946.8ms**（另一格 2221.1ms），而
+        // [Hitch] 只能說「ENGINE side」—— 因為它當時有「區段差一格」的錯誤，
+        // 報出來的 cs=0.0ms 其實是別一格的（見 HitchProbe.BeginFrame 的註解）。
+        // 同一行的 gc=76、heapDelta=+16.0MB 才是可信的，而那是**配置量很大的 C#**
+        // 的指紋，不是 GPU。
+        //
+        // 不用 HitchProbe 包這幾步：底下有些呼叫自己就在 Measure 裡（selLayout
+        // 之類），包起來會嵌套，而嵌套會讓 marked 大於 cs、unmarkedCs 變負數，
+        // 正好毀掉我們要看的那一格。啟動只跑一次，自己拿 Stopwatch 計時最乾淨。
+        var bootWatch = System.Diagnostics.Stopwatch.StartNew();
+        var bootSteps = new System.Text.StringBuilder(256);
+        long bootLast = 0L;
+        void BootStep(string label)
+        {
+            long now = bootWatch.ElapsedMilliseconds;
+            if (bootSteps.Length > 0) bootSteps.Append(' ');
+            bootSteps.Append(label).Append('=').Append(now - bootLast).Append("ms");
+            bootLast = now;
+        }
+
         groupingMode = (SongGroupingMode)Mathf.Clamp(
             PlayerPrefs.GetInt(GroupingModePrefsKey, (int)SongGroupingMode.Genre), 0, 1);
         ApplyCarouselTuning();
+        BootStep("tuning");
 
         ApplyClassicalBookTheme();
+        BootStep("bookTheme");
         selectionAtmosphere = SongSelectionAtmosphere.Attach(selectionPanel);
+        BootStep("atmos");
         // 左右下角那兩塊銘牌：左邊是演奏者本人（頭像、評分、評語），右邊是評分
         // 明細和上次挑戰。那兩個角落原本是 44% 的裸照片。
         // 最上面那條簾桿：左邊回練習室、中間玩家的實力評分（同時是改名／換頭像的
@@ -531,6 +596,7 @@ public class SongSelectionManager : MonoBehaviour
         // 項，而評分搬到桿上之後那兩塊就只剩外框；下緣改成兩條 64 高的入口（左檢
         // 定、右評分明細），讓出 152 給曲目卡。
         rail = SelectionRail.Attach(selectionPanel.GetComponent<RectTransform>(), this);
+        BootStep("rail");
         // 桿要壓在房間上面，但在**場景裡那些控制項**（設定鈕）下面。
         //
         // 場景物件的 sibling index 全部排在執行期才加進去的物件<b>前面</b>，而桿是
@@ -555,16 +621,25 @@ public class SongSelectionManager : MonoBehaviour
         // 上設定書籤同尺寸的書籤（見 SyllabusPlaque）。
         SyllabusPlaque.Attach(selectionPanel.GetComponent<RectTransform>());
         RefreshRecitalToggle();
+        BootStep("plaques");
 
         LoadSongOptions();
+        BootStep("songs");
         EnsureCategoryCarousel();
         PushCategoriesToBar();
         UpdateCategoryCarouselLabel();
+        BootStep("categories");
         BuildLogger.Log($"SongSelectionManager: Start - loaded {songOptions.Count} options.");
         ConfigureCarouselControls();
+        BootStep("controls");
         EnsureCarouselCards();
+        BootStep("cards");
         UpdateCarouselVisuals();
+        BootStep("visuals");
         ShowSelection();
+        BootStep("show");
+        // 一行就講完 2.9 秒花在哪。各步相加約等於整段 Start。
+        Debug.Log($"[SelectBoot] total={bootWatch.ElapsedMilliseconds}ms | {bootSteps}");
         RuntimeSongLibraryPanel.Attach(this, selectionPanel);
         // MIDI 鍵盤操作 ＋ 畫面下緣的區域條。
         SelectionKeyControl.Attach(this, selectionPanel);
@@ -1667,6 +1742,21 @@ public class SongSelectionManager : MonoBehaviour
 
     private void LoadSongOptions()
     {
+        // 逐段計時。`[SelectBoot] songs=` 是整段 Start 裡最大的一塊，而它底下有
+        // 六段互不相干的工作 —— 不切開就只能猜，而我已經猜錯過兩次（先是
+        // ExternalSongLibrary.ResolveAsset 的資料夾列舉，folderScans=0 否證；再是
+        // CreateSongOption 裡的 LoadAudioClip，外部曲庫那條路直接 return null）。
+        var optWatch = System.Diagnostics.Stopwatch.StartNew();
+        var optSteps = new System.Text.StringBuilder(160);
+        long optLast = 0;
+        void OptStep(string label)
+        {
+            long now = optWatch.ElapsedMilliseconds;
+            if (optSteps.Length > 0) optSteps.Append(' ');
+            optSteps.Append(label).Append('=').Append(now - optLast).Append("ms");
+            optLast = now;
+        }
+
         // All playable songs come from the writable portable library. Bundled
         // defaults are seeded into UserSongs by the build/editor setup, so they
         // use the same edit/delete/difficulty-management path as imported songs.
@@ -1677,7 +1767,11 @@ public class SongSelectionManager : MonoBehaviour
         discoveredCategoryOrder.Clear();
         var discovered = new List<SongMetadata>();
         var externalWarnings = new List<string>();
-        foreach (ExternalSongLibrary.LoadedSong loaded in ExternalSongLibrary.LoadAll(out externalWarnings))
+        // 抽出成區域變數**只是為了量它**：放在 foreach 的 header 裡就和 JSON 解析
+        // 混在同一段裡分不開。
+        List<ExternalSongLibrary.LoadedSong> loadedSongs = ExternalSongLibrary.LoadAll(out externalWarnings);
+        OptStep("loadAll");
+        foreach (ExternalSongLibrary.LoadedSong loaded in loadedSongs)
         {
             try
             {
@@ -1697,6 +1791,7 @@ public class SongSelectionManager : MonoBehaviour
                 externalWarnings.Add($"{loaded.entry.folderName}：{ex.Message}");
             }
         }
+        OptStep("json");
         foreach (string warning in externalWarnings)
             BuildLogger.LogWarning("[ExternalSongLibrary] " + warning);
         BuildLogger.Log($"SongSelectionManager: Portable library returned {discovered.Count} categorized entries");
@@ -1749,6 +1844,7 @@ public class SongSelectionManager : MonoBehaviour
                 if (option != null) flatOptions.Add(option);
             }
         }
+        OptStep("options");
         // Group by displayName so the carousel shows one entry per song and keeps difficultyVariants
         songOptions.Clear();
         allSongOptions.Clear();
@@ -1771,7 +1867,9 @@ public class SongSelectionManager : MonoBehaviour
                 allSongOptions.Add(opt);
             }
         }
+        OptStep("group");
         RebuildCategoriesAndVisibleSongs();
+        OptStep("rebuild");
         currentIndex = Mathf.Clamp(currentIndex, 0, Mathf.Max(0, songOptions.Count - 1));
 
         // 沒有影片、沒有封面路徑是**常態**，不是故障：大部分曲子本來就只有一張
@@ -1791,6 +1889,8 @@ public class SongSelectionManager : MonoBehaviour
             BuildLogger.Log($"[SongSelection] {songOptions.Count} 首：{noCover} 首沒有封面路徑、"
                 + $"{noVideo} 首沒有影片。");
         }
+        OptStep("tally");
+        Debug.Log($"[SongOpts] total={optWatch.ElapsedMilliseconds}ms songs={allSongOptions.Count} | {optSteps}");
     }
 
     // 已移除 song_list.json 載入，僅保留自動掃描
@@ -2063,7 +2163,7 @@ public class SongSelectionManager : MonoBehaviour
         string displayName = string.IsNullOrWhiteSpace(metadata.displayName) ? metadata.chartFileName : metadata.displayName;
         AudioClip audioClip = LoadAudioClip(metadata.audioResourcePath, displayName);
         AudioClip pianoClip = LoadAudioClip(metadata.pianoAudioResourcePath, displayName + " (Piano)");
-        Sprite coverSprite = LoadCoverSprite(metadata.coverResourcePath, displayName);
+        // 曲繪不在這裡載：見 SongOption.coverSprite。
 
         var mainAudioManage = FlattenAudioManage(metadata.audioManage, null, false);
         var pianoAudioManage = FlattenAudioManage(metadata.audioManage, null, true);
@@ -2088,7 +2188,6 @@ public class SongSelectionManager : MonoBehaviour
             difficultyName = metadata.difficultyName,
             difficultyLevel = metadata.difficultyLevel,
             author = metadata.author,
-            coverSprite = coverSprite,
             videoPath = metadata.coverResourcePath,
             videoStartTimeSec = 0f,
             audioManageMain = mainAudioManage,
@@ -2103,10 +2202,7 @@ public class SongSelectionManager : MonoBehaviour
         };
         // Extract skip sections from any audio/piano resource windows
         optOut.skipSections = ExtractSkipSections(metadata.audioManage, metadata.audioManageSingle);
-        if (coverSprite == null)
-        {
-            BuildLogger.LogWarning($"SongSelectionManager: Cover sprite not found for '{displayName}' at Resources path '{metadata.coverResourcePath}'");
-        }
+        // 「找不到曲繪」的警告搬到 LoadCoverSprite 裡：這裡還沒載，判斷不出來。
         return optOut;
         
     }
@@ -2118,7 +2214,7 @@ public class SongSelectionManager : MonoBehaviour
         string displayName = string.IsNullOrWhiteSpace(metadata.displayName) ? diff.chartFileName : metadata.displayName;
         AudioClip audioClip = LoadAudioClip(diff.audioResourcePath ?? metadata.audioResourcePath, displayName);
         AudioClip pianoClip = LoadAudioClip(diff.pianoAudioResourcePath ?? metadata.pianoAudioResourcePath, displayName + " (Piano)");
-        Sprite coverSprite = LoadCoverSprite(diff.coverResourcePath ?? metadata.coverResourcePath, displayName);
+        // 曲繪不在這裡載：見 SongOption.coverSprite。
 
         // Only apply speed/windows if the specific difficulty declares them; avoid inheriting from other difficulties.
         var mergedAudioManage = (diff.audioManage != null && diff.audioManage.Count > 0) ? diff.audioManage : null;
@@ -2145,7 +2241,6 @@ public class SongSelectionManager : MonoBehaviour
             difficultyName = diff.difficultyName ?? metadata.difficultyName,
             difficultyLevel = diff.difficultyLevel,
             author = metadata.author,
-            coverSprite = coverSprite,
             videoPath = diff.videoPath,
             videoStartTimeSec = diff.videostartTime,
             // 難度沒宣告就沿用整首歌的設定
@@ -2161,10 +2256,7 @@ public class SongSelectionManager : MonoBehaviour
         };
         // Extract skip sections for this difficulty
         opt.skipSections = ExtractSkipSections(mergedAudioManage, null);
-        if (coverSprite == null)
-        {
-            BuildLogger.LogWarning($"SongSelectionManager: Cover sprite not found for '{displayName}' at Resources path '{diff.coverResourcePath ?? metadata.coverResourcePath}'");
-        }
+        // 同上：警告在 LoadCoverSprite 裡發。
         return opt;
     }
 
@@ -2443,7 +2535,7 @@ public class SongSelectionManager : MonoBehaviour
         // 收起來、譜面檢視器開著、樂譜書開著……），而預覽在那些情況下照樣在放 ——
         // 尤其是開著檢視器翻譜的時候，那正是最容易放到繞回去的時機。擋在哪一條
         // 後面，就等於在那個情況下兩軌又各自飄走。
-        AdvancePreviewLoop();
+        using (HitchProbe.Measure("selPreview")) AdvancePreviewLoop();
 
         if (!carouselInitialized) return;
         // The song cards themselves are UI, so rejecting pointer-over-UI made wheel
@@ -2470,17 +2562,23 @@ public class SongSelectionManager : MonoBehaviour
         ReadPointer(out bool pointerPressed, out Vector2 pointerPosition);
         float wheelDelta = ReadWheelDelta();
 
-        groupingBar.Tick(deltaTime, wheelDelta, pointerPressed, pointerPosition, GetCarouselUICamera());
+        // 每一段自己一個區段。選曲畫面每五格掉一格，而 [SlowFrames] 只認得
+        // bgHarmony —— 這一整條路以前沒有任何探針，所以先量得出來再談改法。
+        using (HitchProbe.Measure("selBar"))
+            groupingBar.Tick(deltaTime, wheelDelta, pointerPressed, pointerPosition, GetCarouselUICamera());
         pointerOverCategoryCarousel = groupingBar.PointerOverBar;
 
         // One notch must never move both strips.
         bool barOwnsWheel = pointerOverCategoryCarousel || groupingBar.IsPopupOpen;
-        HandleCarouselWheel(barOwnsWheel ? 0f : wheelDelta);
-        HandleCarouselDrag(deltaTime, pointerPressed, pointerPosition);
-        UpdateCarouselMotion(deltaTime);
-        LayoutCarouselCards();
-        UpdateInlineDifficultyFade(deltaTime);
-        analysisPanel.Tick(deltaTime);
+        using (HitchProbe.Measure("selMotion"))
+        {
+            HandleCarouselWheel(barOwnsWheel ? 0f : wheelDelta);
+            HandleCarouselDrag(deltaTime, pointerPressed, pointerPosition);
+            UpdateCarouselMotion(deltaTime);
+        }
+        using (HitchProbe.Measure("selLayout")) LayoutCarouselCards();
+        using (HitchProbe.Measure("selFade")) UpdateInlineDifficultyFade(deltaTime);
+        using (HitchProbe.Measure("selAnalysis")) analysisPanel.Tick(deltaTime);
         carouselPointerWasPressed = pointerPressed;
     }
 
@@ -3363,6 +3461,9 @@ public class SongSelectionManager : MonoBehaviour
         PlayPreviewForOption(option, false);
     }
 
+    /// <summary>同一條找不到的路徑只警告一次。</summary>
+    private readonly HashSet<string> _missingCoverWarnings = new HashSet<string>();
+
     public Sprite LoadCoverSprite(string resourcePath, string displayName)
     {
         if (string.IsNullOrWhiteSpace(resourcePath))
@@ -3383,6 +3484,13 @@ public class SongSelectionManager : MonoBehaviour
                 var texture = new Texture2D(2, 2, TextureFormat.RGBA32, true);
                 if (texture.LoadImage(bytes, true))
                 {
+                    // LoadImage 的解碼、mipmap 產生、GPU 上傳全在原生那一側，所以
+                    // [SlowFrames] 會把它算進 engine 而不是 cs —— 建置版實測回到選曲
+                    // 之後有 60 格平均 57.2ms、其中 engine=53.1 而 cs 只有 4.1，
+                    // 而那種「C# 很閒、引擎很忙」正是這一類呼叫的形狀。
+                    // Mark 不計時，只在那一格的 [Hitch] 後面留下「期間發生了什麼」，
+                    // 所以不會和既有探針嵌套。
+                    HitchProbe.Mark($"cover({texture.width}x{texture.height} {bytes.Length / 1024}KB)");
                     texture.name = Path.GetFileNameWithoutExtension(externalPath);
                     texture.filterMode = FilterMode.Trilinear;
                     texture.anisoLevel = 4;
@@ -3429,10 +3537,11 @@ public class SongSelectionManager : MonoBehaviour
             return created;
         }
 
-        //Debug.LogWarning(
-        //    $"SongSelectionManager: Cover art for '{displayName}' not found at Resources path '{resourcePath}'. " +
-        //    "Ensure the image is placed under 'Assets/Resources', and its Texture Type is 'Sprite (2D and UI)' or provide a valid resource path without extension.");
-
+        // 這個警告原本在 CreateSongOption 裡（判斷 coverSprite == null）。曲繪改成
+        // 延遲載入之後那裡判斷不出來，所以搬到這裡 —— 真的找不到的那一刻。
+        // 每一條路徑只會走到一次（_spriteCache 記得成功的那些），所以不會灌 log。
+        if (_missingCoverWarnings.Add(resourcePath))
+            BuildLogger.LogWarning($"SongSelectionManager: Cover art for '{displayName}' not found at '{resourcePath}'.");
         return null;
     }
 

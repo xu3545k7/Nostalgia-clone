@@ -190,6 +190,7 @@ public sealed class GameplayEntryPresentation : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("entryPres");
         if (!gameplayActive) return;
         Vector2 pointer = ReadPointer();
         if ((pointer - lastPointer).sqrMagnitude > 2.25f)

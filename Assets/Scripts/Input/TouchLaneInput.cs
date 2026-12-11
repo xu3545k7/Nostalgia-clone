@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.LowLevel;
@@ -89,7 +89,11 @@ public class TouchLaneInput : MonoBehaviour
         if (paused) ReleaseAll(Time.realtimeSinceStartupAsDouble);
     }
 
-    private void LateUpdate() => edgesValid = RebuildLaneEdges();
+    private void LateUpdate()
+    {
+        using var _hp = HitchProbe.Measure("touchLane");
+        edgesValid = RebuildLaneEdges();
+    }
 
     private bool RebuildLaneEdges()
     {

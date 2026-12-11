@@ -15,14 +15,29 @@ using UnityEngine.UI;
 /// percentile of the library -- so a vertex on the bright ring says "this chart
 /// earns that word", and the same shape means the same thing on every song.
 ///
+/// **外圈不是上限。** 它是第 97 百分位，所以每一軸都有 1.5~3.1% 的譜在它外面；
+/// 夾掉的話那一撮全部貼在同一條線上。頂點可以畫到
+/// <see cref="ChartAnalysisVocabulary.RadarAxis.MaxRadius"/>，位置由
+/// <see cref="Measure"/> 讓出來 —— **網收進去，不是讓圖長出去**：標籤早就畫在這個
+/// Graphic 的 rect 外面了（半徑 54 的那一張卡，標籤落在 65），再往外推會壓到卡片。
+/// 收進去之後，頂點最遠剛好落在舊的外圈位置，外面的東西一個都沒動。
+///
 /// **Why six axes and not nine.** Leaps and octaves are the same question asked
 /// twice, as are runs, arpeggios and trills. Given a spoke each they dilute one
 /// another and the polygon collapses towards the centre, so each group
 /// contributes its strongest member on one spoke instead.
 /// </remarks>
+[RequireComponent(typeof(CanvasRenderer))]
 public sealed class ChartRadarGraphic : MaskableGraphic
 {
     private const int Axes = 6;
+    /// <summary>
+    /// 軸標籤離中心多遠，單位是「頂點最遠能到的距離」（不是外圈的半徑）。
+    /// </summary>
+    /// <remarks>
+    /// 綁在最遠距離上而不是外圈上：綁外圈的話，超出帶一開放，凸出去的頂點就會戳到
+    /// 標籤的字。這樣寫則是標籤永遠在所有可能的頂點外面那一截。
+    /// </remarks>
     private const float LabelReach = 1.20f;
 
     private readonly List<ChartAnalysisVocabulary.RadarAxis> traits =
@@ -219,7 +234,8 @@ public sealed class ChartRadarGraphic : MaskableGraphic
                 ? new Color(ink.r, ink.g, ink.b, 1f)
                 : new Color(ink.r, ink.g, ink.b, 0.48f);
             ClassicalBookUITheme.ApplyLocalizedFont(label);
-            label.rectTransform.anchoredPosition = centre + Direction(i) * (radius * LabelReach);
+            label.rectTransform.anchoredPosition = centre + Direction(i)
+                * (radius * ChartAnalysisVocabulary.RadarAxis.MaxRadius * LabelReach);
         }
 
         LayOutLegend(legendY);
@@ -238,7 +254,9 @@ public sealed class ChartRadarGraphic : MaskableGraphic
         Rect r = rectTransform.rect;
         float reserved = HasLegend ? 20f : 0f;
         centre = new Vector2(r.center.x, r.center.y + reserved * 0.5f);
-        radius = Mathf.Min(r.width, r.height - reserved) * 0.5f - 16f;
+        // 除以 MaxRadius：這個尺寸是「頂點最遠能到哪」，外圈要退進來才放得下超出帶。
+        radius = (Mathf.Min(r.width, r.height - reserved) * 0.5f - 16f)
+            / ChartAnalysisVocabulary.RadarAxis.MaxRadius;
         legendY = r.yMin + 10f;
     }
 

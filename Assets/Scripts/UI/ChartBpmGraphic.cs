@@ -26,6 +26,7 @@ using UnityEngine.UI;
 /// of the piece. The curve is stored raw and multiplied at draw time, so the
 /// labels follow the stepper without anything being recomputed.
 /// </remarks>
+[RequireComponent(typeof(CanvasRenderer))]
 public sealed class ChartBpmGraphic : MaskableGraphic
 {
     private const float MinimumSpan = 8f;

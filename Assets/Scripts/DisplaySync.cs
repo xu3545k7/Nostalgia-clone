@@ -18,9 +18,13 @@ public static class DisplaySync
         int nativeRefresh = refreshValue > 1.0
             ? Mathf.RoundToInt((float)refreshValue)
             : GameplayTargetFrameRate;
-        QualitySettings.vSyncCount = 1;
-        Application.targetFrameRate = Mathf.Max(60, nativeRefresh);
-        Debug.Log($"[Display Sync] vSync=1 native={nativeRefresh}Hz target={Application.targetFrameRate}");
+        // 上限只由 PerformanceSettings 決定，這裡先給預設那一格（跟著螢幕）；玩家
+        // 自己選的那一格晚一點由 SettingsManager 套上來。走同一條路是為了讓「垂直
+        // 同步沒生效就退到 targetFrameRate」那道後備對兩邊都成立 ——
+        // 見 PerformanceSettings.ReportVSyncIgnored。
+        PerformanceSettings.ApplyFrameCap(PerformanceSettings.FrameCapDisplay);
+        Debug.Log($"[Display Sync] vSync={QualitySettings.vSyncCount} native={nativeRefresh}Hz " +
+            $"target={Application.targetFrameRate} cap={PerformanceSettings.EffectiveCapFps}fps");
 
         MatchNativeResolution();
 
@@ -31,6 +35,7 @@ public static class DisplaySync
         UnityEngine.Object.DontDestroyOnLoad(diagnostics);
         diagnostics.hideFlags = HideFlags.HideInHierarchy;
         diagnostics.AddComponent<FramePacingProbe>();
+        diagnostics.AddComponent<VSyncWatchdog>();
     }
 
     /// <summary>
@@ -135,6 +140,7 @@ internal sealed class FramePacingProbe : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("dispSync");
         if (cachedGameManager == null && Time.unscaledTime >= nextManagerLookup)
         {
             cachedGameManager = GameManager.Instance;
@@ -194,5 +200,90 @@ internal sealed class FramePacingProbe : MonoBehaviour
                 $"gc0={gc0} visualDeltaMax={maxVisualClockDeltaMs:F2}ms");
         }
         ResetSample();
+    }
+}
+
+/// <summary>
+/// 看垂直同步到底有沒有生效；沒有的話叫 PerformanceSettings 換一道上限。
+/// </summary>
+/// <remarks>
+/// **沒有 API 可以問。** <c>QualitySettings.vSyncCount</c> 是「我們要求了什麼」，
+/// 不是「驅動照做了沒」—— 顯卡控制台裡的「垂直同步：關閉」會直接覆蓋應用程式的
+/// 要求，而 Unity 這一側完全看不出來。唯一問得到的地方是實際幀率：量到的幀數明顯
+/// 超過「刷新率 ÷ vSyncCount」就只有一個解釋。
+///
+/// 門檻放到 1.25 倍、而且要連續兩秒：驅動真的關掉時幀率是往上衝好幾倍（144 Hz 的
+/// 螢幕上常見三四百），不會卡在 1.1 倍這種模糊地帶。往上誤判的代價也不大
+/// （vSyncCount=0 ＋ targetFrameRate 等於同一個上限），但誤判會印一行警告，所以
+/// 還是留足餘裕。
+///
+/// 下定論之後就停住，不再量。設定頁改過上限會讓 <c>FrameCapGeneration</c> 變動，
+/// 那時重新量一輪 —— 玩家從「跟螢幕」改成 30 fps 的時候，這才是上限第一次真的
+/// 會不會生效的時刻。沒有掛 HitchProbe：下定論之前每幀是幾個浮點運算，之後是一次
+/// 整數比較，掛一支探針比它本身貴。
+/// </remarks>
+internal sealed class VSyncWatchdog : MonoBehaviour
+{
+    /// <summary>一輪量多久。</summary>
+    private const float WindowSeconds = 2f;
+    /// <summary>超過上限這個倍數才算「垂直同步沒生效」。</summary>
+    private const float OvershootShare = 1.25f;
+    /// <summary>一輪至少要這麼多幀才算數（30 fps 上限時兩秒也只有 60 幀）。</summary>
+    private const int MinSamples = 30;
+    /// <summary>連續這麼多輪都正常就不用再看了。</summary>
+    private const int CleanWindowsBeforeGivingUp = 5;
+    /// <summary>剛改過上限的這段時間不算：引擎要幾幀才穩定下來。</summary>
+    private const float SettleSeconds = 1f;
+
+    private float elapsed;
+    private int frames;
+    private int cleanWindows;
+    private int generation = -1;
+    private float settledAt;
+    private bool done;
+
+    private void Update()
+    {
+        if (generation != PerformanceSettings.FrameCapGeneration)
+        {
+            generation = PerformanceSettings.FrameCapGeneration;
+            cleanWindows = 0;
+            done = false;
+            elapsed = 0f;
+            frames = 0;
+            settledAt = Time.unscaledTime + SettleSeconds;
+        }
+        if (done) return;
+        if (Application.isMobilePlatform || PerformanceSettings.VSyncIgnored)
+        {
+            // 手機上 vSyncCount 本來就被忽略、上限本來就走 targetFrameRate；
+            // 已經下過定論的也不用再看。
+            done = true;
+            enabled = false;
+            return;
+        }
+        if (Time.unscaledTime < settledAt) return;
+
+        float dt = Time.unscaledDeltaTime;
+        // 載入、alt-tab、斷點那幾幀不算（太慢的幀只會把平均往下拉，不會造成誤判，
+        // 但會讓一輪的長度失去意義）。
+        if (dt <= 0.00002f || dt > 0.05f) return;
+        frames++;
+        elapsed += dt;
+        if (elapsed < WindowSeconds || frames < MinSamples) return;
+
+        float fps = frames / elapsed;
+        int cap = PerformanceSettings.EffectiveCapFps;
+        if (cap > 0 && fps > cap * OvershootShare)
+        {
+            PerformanceSettings.ReportVSyncIgnored(fps);
+            done = true;
+            enabled = false;
+            return;
+        }
+
+        elapsed = 0f;
+        frames = 0;
+        if (++cleanWindows >= CleanWindowsBeforeGivingUp) done = true;
     }
 }

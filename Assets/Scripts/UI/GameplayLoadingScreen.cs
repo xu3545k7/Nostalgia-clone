@@ -1,4 +1,4 @@
-using System.Collections;
+﻿using System.Collections;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -400,6 +400,7 @@ public class GameplayLoadingScreen : MonoBehaviour
     /// </remarks>
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("loadScreen");
         if (group == null || group.alpha <= 0.001f) return;
         clock += Time.unscaledDeltaTime;
 

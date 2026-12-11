@@ -5,6 +5,23 @@ using UnityEngine;
 /// Pulses a renderer's emission whenever the judgment line should light up.
 /// Assign the glow material in the inspector and call TriggerGlow() after each hit.
 /// </summary>
+/// <remarks>
+/// **現在沒有人叫它了**（2026-12-03）。三條路徑都改掉了：
+///
+/// * <c>HitParticleManager</c> 和 <c>ParticleEffectPlayer</c> 的每一次打擊
+/// * <c>BeatLineController</c> 的每一條拍子線
+///
+/// 理由是這個元件**連鍵道參數都沒有**：不管打第 3 格還是第 25 格，整條線一模
+/// 一樣地亮。一個每次都一樣的反應不帶任何資訊，而它又夠亮（shader 的
+/// <c>_PulseStrength</c> 是 3.5，拍子那一下的強度 1.35，乘起來 4.7），於是
+/// 180 BPM 下一秒閃三次 —— 使用者的說法是「一直閃比較廉價」，那是對的。
+///
+/// 判定線的反應改由 <see cref="Effects.JudgmentLineWave"/> 接手：那邊是幾何不是
+/// 亮度，而且**彈了什麼就做什麼**（擊鍵、長押、斷奏、滑奏、拍點各有自己的記號）。
+///
+/// 這支留著是因為它是一個通用的 API（材質的 emission 脈衝），而且
+/// <c>JudgmentLineBar</c> 還會自己掛上來。要用的人照舊能用。
+/// </remarks>
 [DefaultExecutionOrder(-15)]
 public class JudgmentLineGlow : MonoBehaviour
 {

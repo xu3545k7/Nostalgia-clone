@@ -1,4 +1,4 @@
-using System.Collections;
+﻿using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -114,6 +114,7 @@ public sealed class ChartOverviewStage : MonoBehaviour
     /// </remarks>
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("ovStage");
         var viewer = ChartOverviewViewer.Instance;
         if (viewer == null || !viewer.IsOpen)
         {

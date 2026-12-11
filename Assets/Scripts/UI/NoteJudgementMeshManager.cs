@@ -21,12 +21,6 @@ public class NoteJudgementMeshManager : MonoBehaviour
     [SerializeField, Tooltip("Lay the light on the track instead of firing it up off the surface. Both frames are computed either way; this only picks which one the mesh is drawn in.")]
     private bool layOnTrack = true;
 
-    [SerializeField, Tooltip("A struck note throws a rune burst alongside its light column.")]
-    private bool enableRuneBurst = true;
-
-    [SerializeField, Tooltip("A slide shows only its rune burst and wake — no light column. The column is a vertical flash at one lane, and it sits on top of the wake that is the whole point of a slide's feedback.")]
-    private bool slideSkipsLightColumn = true;
-
     [SerializeField, Min(0.01f), Tooltip("Time for a column struck under the sustain pedal to hold its height and fade out. Longer than the normal return, because nothing is travelling: the lingering is the pedal.")]
     private float sustainedReleaseDuration = 0.30f;
     [SerializeField, Min(0.05f), Tooltip("Automatic return delay for Tap/STAC and a failsafe for paths without key-up events.")]
@@ -633,37 +627,15 @@ public class NoteJudgementMeshManager : MonoBehaviour
         bool isStaccato = note != null && note.IsStaccato;
         persistent = persistent && !isStaccato;
 
-        // Everything that is not a Hold throws runes instead of a light column.
-        // The column's height depended on how long the key stayed down, whether
-        // the pedal was in, and whether the note was a STAC, so the same
-        // judgment never drew the same shape twice. Runes rise a fixed height.
-        // A Hold keeps the column: there the sustained vertical is showing that
-        // contact is still being held, which is worth drawing.
-        // Only a note that was actually struck. TryGetMaterial above does not
-        // filter on the result -- it hands back the shared vertex-colour
-        // material whatever happened -- so Miss and Fail reach here too, and a
-        // missed note has already scrolled past the line. Their bursts were the
-        // runes appearing away from the judgment line.
-        bool struck = result == JudgmentResult.Perfect ||
-                      result == JudgmentResult.Great ||
-                      result == JudgmentResult.Good;
-
-        // The burst sits on top of the light column rather than replacing it,
-        // so this falls through to the mesh either way. A Hold gets one only
-        // when its column is first placed: the refresh path below re-enters
-        // here to keep a held note lit, and firing on each of those would leave
-        // a Hold spraying runes for as long as it is held.
-        if (enableRuneBurst && struck && note != null &&
-            (!persistent || !activePersistentEffects.ContainsKey(note)))
-        {
-            PlayRuneBurst(note, inputLane);
-        }
-
-        // A slide's feedback is the wake it leaves along the lane it crossed.
-        // The light column is a vertical flash at a single lane, drawn on top
-        // of exactly the runes that carry the direction, so for a slide it is
-        // the thing in the way rather than the thing being read.
-        if (slideSkipsLightColumn && !persistent && IsSlideNote(note)) return;
+        // 符文爆發拿掉了（2026-12-03，使用者：「盧恩文字可以去掉了，看不太出來」）。
+        // 24 個 Elder Futhark 字母在判定線上升起，一顆字約一個音符寬的 0.55 倍、
+        // 飛 1.9 個音符高 —— 在遊玩的視距下那是**讀不出是字**的大小，而「是字」
+        // 正是它唯一的賣點。滑奏原本連光柱都讓給它（slideSkipsLightColumn），
+        // 所以那條路也一起還原：滑奏現在和別的音符一樣有光柱，而「往哪邊走」
+        // 改由判定線自己講（JudgmentLineWave 的滑奏是整排往行進方向倒的光線束）。
+        //
+        // RuneBurstEmitter / RuneGlyphs / RuneGlyph.shader 三個檔案一起刪了，
+        // 連同 ParticleEffectPlayer 開場預熱那張 24×96×96 的 CPU 光柵化圖集。
 
         if (persistent && note != null)
         {
@@ -806,52 +778,11 @@ public class NoteJudgementMeshManager : MonoBehaviour
         return true;
     }
 
-    private void PlayRuneBurst(NoteController note, int inputLane)
-    {
-        if (note == null) return;
-        if (!TryGetJudgmentLineOrigin(note, out Vector3 position, out float width, inputLane)) return;
-
-        bool rightHand = ResolveIsRightHand(note, inputLane);
-        RuneBurstEmitter emitter = RuneBurstEmitter.EnsureCreated();
-        emitter.Play(position, width, rightHand);
-
-        // A slide additionally throws a wake back along the lane it crossed.
-        // The direction comes from the note rather than from the input, because
-        // the lane the player happened to press is anywhere inside the slide's
-        // contact range and says nothing about which way the note runs.
-        if (TryGetSlideDirection(note, out float slideDirection))
-        {
-            emitter.PlaySlideWake(position, width, rightHand, slideDirection);
-        }
-    }
-
     private static bool IsSlideNote(NoteController note)
     {
         try
         {
             return note != null && note.IsSlide;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// The direction a slide travels: positive toward higher lanes.
-    /// </summary>
-    private static bool TryGetSlideDirection(NoteController note, out float direction)
-    {
-        direction = 0f;
-        try
-        {
-            if (note == null || !note.IsSlide) return false;
-            var data = note.NoteData;
-            if (data == null) return false;
-            int span = data.endLane - data.startLane;
-            if (span == 0) return false;
-            direction = Mathf.Sign(span);
-            return true;
         }
         catch
         {

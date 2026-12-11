@@ -6,6 +6,7 @@ using UnityEngine.UI;
 /// Kept procedural so it remains sharp at every Canvas Scaler resolution.
 /// </summary>
 [AddComponentMenu("UI/Bookmark Graphic")]
+[RequireComponent(typeof(CanvasRenderer))]
 public sealed class BookmarkGraphic : MaskableGraphic
 {
     [SerializeField, Min(2f)] private float notchDepth = 22f;

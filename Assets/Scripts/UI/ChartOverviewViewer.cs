@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -322,6 +322,7 @@ public sealed class ChartOverviewViewer : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("ovQuad");
         if (!open) return;
         HandleZoomKeys();
         // 選曲畫面在捲動或換歌時會重新開始播放，所以要持續蓋。

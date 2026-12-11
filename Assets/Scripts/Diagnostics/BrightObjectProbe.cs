@@ -1,4 +1,16 @@
-﻿using System.Collections.Generic;
+﻿// 只在 Editor 和開發建置裡存在。
+//
+// 這支探針是為了追「判定線附近在發光的是什麼」寫的，那個 bug 已經結案；但它用
+// [RuntimeInitializeOnLoadMethod] 自我安裝、而且**沒有任何守門**，所以正式版也
+// 在跑：每首歌第 8 秒 FindObjectsByType<Renderer>() ＋ FindObjectsByType<Graphic>()
+// 掃全場，每個 renderer new 一塊 MaterialPropertyBlock，每個材質在迴圈裡 new 兩個
+// 四元素字串陣列，再對每個物件往上走一遍階層組路徑字串。節奏遊戲不該在歌曲途中
+// 做這件事（實測 Player.log 第 214 行，使用者的建置版真的跑過）。
+//
+// Player 目標的 rsp 兩個符號都沒有定義，所以正式版整支編掉；要用的時候在
+// Build Settings 勾 Development Build，或直接在 Editor 裡按 Play。
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
@@ -454,3 +466,4 @@ public class BrightObjectProbe : MonoBehaviour
         return sb.ToString();
     }
 }
+#endif

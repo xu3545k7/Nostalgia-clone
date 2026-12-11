@@ -634,6 +634,7 @@ public sealed class SongScoreBookOverlay : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("scoreBook");
         for (int i = 0; i < difficultyEntries.Count; i++)
         {
             DifficultyEntry entry = difficultyEntries[i];

@@ -129,6 +129,7 @@ public sealed class MidiSweepCalibrationOverlay : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("sweepCal");
         float now = Time.unscaledTime;
 
         // 開起來的那一幀不聽鍵盤：打開它的那一下不該順手把它關掉。

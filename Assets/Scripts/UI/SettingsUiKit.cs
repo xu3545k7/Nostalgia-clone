@@ -965,6 +965,7 @@ public sealed class SettingsButtonFeel : MonoBehaviour,
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selUiKit");
         bool usable = button == null || button.interactable;
         float wantHover = usable && pointerInside ? 1f : 0f;
         float wantPress = usable && pointerDown && pointerInside ? 1f : 0f;
@@ -1035,6 +1036,7 @@ public sealed class SettingsSwitch : MonoBehaviour
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selUiKit");
         if (Mathf.Approximately(state, target)) return;
         state = Mathf.MoveTowards(state, target, Time.unscaledDeltaTime / 0.14f);
         Apply();
@@ -1073,6 +1075,7 @@ public sealed class SettingsRowHover : MonoBehaviour, IPointerEnterHandler, IPoi
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selUiKit");
         float want = inside ? 1f : 0f;
         if (Mathf.Approximately(state, want)) return;
         state = Mathf.MoveTowards(state, want, Time.unscaledDeltaTime / 0.10f);

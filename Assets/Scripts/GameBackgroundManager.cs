@@ -122,7 +122,8 @@ public class GameBackgroundManager : MonoBehaviour
 
     private RectTransform _infoBody;
     private CollapseArrowGraphic _infoArrow;
-    private DifficultyBadgeGraphic _difficultyBadge;
+    // 2026-12-11：緞帶拿掉了。這一塊現在只是一個空的容器，字直接寫在紙卡上。
+    private RectTransform _difficultyGroup;
     private TextMeshProUGUI _difficultyName;
     private TextMeshProUGUI _difficultyLevel;
     private Canvas _classicalSongInfoOverlay;
@@ -824,31 +825,49 @@ public class GameBackgroundManager : MonoBehaviour
     }
 
     /// <summary>
-    /// 難度牌：整塊都是難度色的漸層，名稱和等級都是白的，等級放大。
+    /// 難度：直接寫在紙卡上的一行字，沒有底板。
     /// </summary>
+    /// <remarks>
+    /// 2026-12-11 使用者：「我放棄左上的緞帶了，改成直接在上面寫字就好」。
+    ///
+    /// **為什麼沒有底板之後反而要重排。** 緞帶在的時候字是米白的、靠底板和紙分開，
+    /// 名字靠左、等級靠右撐滿 206 的寬度是為了把那條帶子填滿。帶子沒了就沒有東西
+    /// 要填，兩個字之間那段空白會變成一道沒有理由的縫（使用者：「不用站滿，擁擠
+    /// 一點」）。所以改成名字和等級**貼在一起**，等級的位置由名字量出來的墨跡右緣
+    /// 決定（<see cref="PackDifficultyLine"/>）。
+    ///
+    /// 名字是書寫體（Playball）、等級是碑刻體。**書寫體的數字不能用**：
+    /// 1 是一撇、3 要下沉，「11」會讀成兩道斜線、「13」分不出來。離線比過三種
+    /// （全書寫體／名字書寫體＋等級碑刻體／全碑刻體）。
+    /// </remarks>
     private void BuildDifficultyBadge(RectTransform card)
     {
-        if (card == null || _difficultyBadge != null) return;
+        if (card == null || _difficultyGroup != null) return;
 
-        GameObject badgeObject = new GameObject("DifficultyBadge", typeof(RectTransform),
-            typeof(CanvasRenderer), typeof(DifficultyBadgeGraphic));
-        badgeObject.layer = 5;
-        RectTransform rect = badgeObject.GetComponent<RectTransform>();
-        rect.SetParent(card, false);
-        SetPanelRect(rect, new Vector2(14f, -142f), new Vector2(176f, 60f));
-        _difficultyBadge = badgeObject.GetComponent<DifficultyBadgeGraphic>();
-        _difficultyBadge.raycastTarget = false;
+        GameObject groupObject = new GameObject("Difficulty", typeof(RectTransform));
+        groupObject.layer = 5;
+        _difficultyGroup = groupObject.GetComponent<RectTransform>();
+        _difficultyGroup.SetParent(card, false);
+        SetPanelRect(_difficultyGroup, new Vector2(14f, -142f), new Vector2(206f, 60f));
 
-        _difficultyName = MakeBadgeLabel(rect, "Name", 17f, TextAlignmentOptions.MidlineLeft);
-        SetPanelRect(_difficultyName.rectTransform, new Vector2(14f, -8f), new Vector2(104f, 44f));
+        // **兩段同點數。** 書寫體的字腔比碑刻體小很多（Playball 的 x 高只有
+        // 0.40 em），同一個點數看起來會小一截 —— 第一版照 x 高換算成 24，結果
+        // 名字在數字旁邊整個被壓掉（使用者：「難度字體太小」）。34 的時候兩邊的
+        // 大寫高剛好對上（Playball 0.706 em = 24.0，Cinzel 0.70 em = 23.8），
+        // 讀起來才是同一行寫出來的字。最長的 Beginner 在 34pt 墨跡寬 109，
+        // 加上縫和兩位數的等級是 147，還在這一格的 206 裡面。
+        _difficultyName = MakeBadgeLabel(_difficultyGroup, "Name", 34f,
+            TextAlignmentOptions.BaselineLeft, 15f, 0f, true);
+        SetPanelRect(_difficultyName.rectTransform, new Vector2(0f, -4f), new Vector2(150f, 52f));
 
-        // 等級放大：這張卡上唯一一眼就要讀到的數字。
-        _difficultyLevel = MakeBadgeLabel(rect, "Level", 34f, TextAlignmentOptions.MidlineRight);
-        SetPanelRect(_difficultyLevel.rectTransform, new Vector2(96f, -6f), new Vector2(66f, 48f));
+        // 等級：這張卡上唯一一眼就要讀到的數字。
+        _difficultyLevel = MakeBadgeLabel(_difficultyGroup, "Level", 34f,
+            TextAlignmentOptions.BaselineLeft, 22f, 0f, false);
+        SetPanelRect(_difficultyLevel.rectTransform, new Vector2(0f, -4f), new Vector2(60f, 52f));
     }
 
     private static TextMeshProUGUI MakeBadgeLabel(RectTransform parent, string name,
-        float size, TextAlignmentOptions alignment)
+        float size, TextAlignmentOptions alignment, float minSize, float spacing, bool script)
     {
         GameObject labelObject = new GameObject(name, typeof(RectTransform),
             typeof(CanvasRenderer), typeof(TextMeshProUGUI));
@@ -856,13 +875,66 @@ public class GameBackgroundManager : MonoBehaviour
         labelObject.GetComponent<RectTransform>().SetParent(parent, false);
         TextMeshProUGUI label = labelObject.GetComponent<TextMeshProUGUI>();
         label.fontSize = size;
-        label.fontStyle = FontStyles.Bold;
+        // 碑刻體要補一點假粗體（理由同緞帶），書寫體**不可以**：等量外擴會把連筆
+        // 那一段翻好幾倍，筆勢就平掉了。
+        label.fontStyle = script ? FontStyles.Normal : FontStyles.Bold;
+        // **垂直要對基線，不能對框底。** Bottom 是把那一行的**下伸線**貼到框底，
+        // 而下伸量是各個字型自己的（Cinzel 0.372 em、Playball 另一個數字），
+        // 兩段字的基線就會差一截，數字看起來像浮在名字上面。Baseline 把基線直接
+        // 放在框的垂直中線，兩邊用同一條線。
         label.alignment = alignment;
-        label.color = Color.white;          // 顏色只由底板負責
         label.raycastTarget = false;
         label.textWrappingMode = TextWrappingModes.NoWrap;
+        // 框高 < 字級 × 1.5 的時候 TMP 會整段不畫，所以一律 Overflow。
         label.overflowMode = TextOverflowModes.Overflow;
+        label.characterSpacing = spacing;
+        // **自動縮字要關掉。** 它一開，TMP 會把字級調成「剛好塞進框」，而量墨跡
+        // 右緣是在框比字寬的前提下做的；縮過的名字量出來的位置會跟著框走，等級就
+        // 黏不住了。名字框給到 150，難度名再長也塞得下。
+        label.enableAutoSizing = false;
+        label.fontSizeMin = minSize;
+        label.fontSizeMax = size;
+        if (script) ClassicalBookUITheme.ApplyScriptFont(label);
+        else ClassicalBookUITheme.ApplyDisplayFont(label);
         return label;
+    }
+
+    /// <summary>紙卡上的墨色：把難度色壓暗到對比度達標為止。</summary>
+    /// <remarks>
+    /// 原本是固定乘 0.68，而**固定的係數對四個顏色不會同時成立**：紙是
+    /// (0.94, 0.90, 0.82)，黃色壓 0.68 之後只有 3.2:1，紫色卻已經 6.9:1。
+    /// 改成二分搜尋到指定的對比度，四個顏色各自落在自己的係數上
+    /// （綠 0.61、黃 0.53、紅 0.82、紫 0.76）。
+    /// </remarks>
+    private static Color PaperInk(Color theme, float target = 5f)
+    {
+        float lo = 0.02f, hi = 1f;
+        for (int i = 0; i < 24; i++)
+        {
+            float mid = (lo + hi) * 0.5f;
+            if (PaperContrast(theme * mid) >= target) lo = mid; else hi = mid;
+        }
+        return new Color(theme.r * lo, theme.g * lo, theme.b * lo, 1f);
+    }
+
+    private static float PaperContrast(Color ink)
+    {
+        // 紙面是 paper.color（見 MakeInfoCard）。
+        float paper = RelativeLuminance(new Color(0.94f, 0.90f, 0.82f, 1f)) + 0.05f;
+        float mark = RelativeLuminance(ink) + 0.05f;
+        return paper > mark ? paper / mark : mark / paper;
+    }
+
+    private static float RelativeLuminance(Color c)
+    {
+        return 0.2126f * SrgbToLinear(c.r) + 0.7152f * SrgbToLinear(c.g)
+             + 0.0722f * SrgbToLinear(c.b);
+    }
+
+    private static float SrgbToLinear(float c)
+    {
+        c = Mathf.Clamp01(c);
+        return c <= 0.04045f ? c / 12.92f : Mathf.Pow((c + 0.055f) / 1.055f, 2.4f);
     }
 
     private static RectTransform MakeInfoCard(Transform parent, string name,
@@ -1365,7 +1437,7 @@ public class GameBackgroundManager : MonoBehaviour
             {
                 // 難度牌接手之後這一個永遠不再開回來。它還是唯一的資料來源
                 // （ApplyDifficultyTheme 要從它的字串剖名稱和等級），只是不再上場。
-                _difficultyViewport.gameObject.SetActive(_difficultyBadge == null &&
+                _difficultyViewport.gameObject.SetActive(_difficultyName == null &&
                     _gameplayHudPresentationVisible && !string.IsNullOrEmpty(gameplayDifficultyText.text));
             }
             ApplyDifficultyTheme(gameplayDifficultyText.text);
@@ -1399,24 +1471,32 @@ public class GameBackgroundManager : MonoBehaviour
         Color theme = string.IsNullOrEmpty(parsedName)
             ? DifficultyVisualPalette.ForLevel(_difficultyThemeLevel)
             : DifficultyVisualPalette.For(parsedName, _difficultyThemeLevel);
-        if (gameplayDifficultyText != null)
-        {
-            // 紙卡是米色的，飽和度全開的黃或綠在上面幾乎讀不到，所以壓暗再用。
-            gameplayDifficultyText.color = new Color(theme.r * 0.68f, theme.g * 0.68f,
-                theme.b * 0.68f, 1f);
-        }
+        // 紙卡是米色的，飽和度全開的黃或綠在上面幾乎讀不到，所以壓暗再用。
+        Color ink = PaperInk(theme);
+        if (gameplayDifficultyText != null) gameplayDifficultyText.color = ink;
 
         // 難度牌：整塊上色，名稱和等級都是白的。
         //
         // 名稱剖不出來的時候留空而不是填 caption：caption 可能是「Lv. 16~8」
         // 這種還沒選的區間，整串塞進一個 104 寬的框裡只會被截成一堆雜訊。
+        //
+        // 換字要跟著重挑字型：難度名是譜面自己寫的字，可能是日文（<c>ApplyContentFont</c>
+        // 按**內容**挑，不是按介面語言）。選曲畫面那條書籤就是這樣做的。
         if (_difficultyName != null)
-            _difficultyName.text = string.IsNullOrEmpty(parsedName)
-                ? string.Empty : parsedName.ToUpperInvariant();
+        {
+            // **不再轉成全大寫。** 書寫體的大寫是裝飾性的起筆，一整串全大寫
+            // （MASTER）在銅版體裡幾乎認不出字母，首字大寫才是它本來要寫的樣子。
+            _difficultyName.text = TitleCase(parsedName);
+            _difficultyName.color = ink;
+            ClassicalBookUITheme.ApplyScriptFont(_difficultyName);
+        }
         if (_difficultyLevel != null)
+        {
             _difficultyLevel.text = _difficultyThemeLevel > 0
                 ? _difficultyThemeLevel.ToString() : string.Empty;
-        if (_difficultyBadge != null) _difficultyBadge.Ink = theme;
+            _difficultyLevel.color = ink;
+        }
+        PackDifficultyLine();
 
         if (_difficultyFrame != null)
         {
@@ -1425,6 +1505,57 @@ public class GameBackgroundManager : MonoBehaviour
             _difficultyFrame.Level = _difficultyThemeLevel;
             _difficultyFrame.OverrideInk = theme;
         }
+    }
+
+    /// <summary>
+    /// 把等級貼到名字後面。
+    /// </summary>
+    /// <remarks>
+    /// **量的是墨跡右緣，不是前進寬度。** 書寫體最後一筆的出鋒會伸到字框外面，
+    /// Playball 最多 0.29 em（f），Pinyon 是 0.32 em（d、l）。照 preferredWidth
+    /// 擺，那一撇會從數字上穿過去；照最壞情況留一道固定的縫，結尾是 t 的 Expert
+    /// 又會鬆掉一截 —— 那就是上一版「站滿」的縫換個地方再長一次。TMP 的
+    /// characterInfo 裡有每個字的四個網格頂點，取最大的 x 就是墨跡的右緣。
+    ///
+    /// <c>ForceMeshUpdate</c> 在物件沒啟用的時候**不做事**，量出來會是 0；那時候
+    /// 退回前進寬度加上最壞情況的出鋒，等卡真的顯示出來再量一次。
+    /// </remarks>
+    private void PackDifficultyLine()
+    {
+        if (_difficultyName == null || _difficultyLevel == null) return;
+
+        float right = 0f;
+        if (!string.IsNullOrEmpty(_difficultyName.text))
+        {
+            if (_difficultyName.isActiveAndEnabled)
+            {
+                _difficultyName.ForceMeshUpdate();
+                var info = _difficultyName.textInfo;
+                for (int i = 0; i < info.characterCount; i++)
+                {
+                    if (!info.characterInfo[i].isVisible) continue;
+                    right = Mathf.Max(right, info.characterInfo[i].vertex_BR.position.x);
+                }
+            }
+            if (right <= 0.01f)
+                right = _difficultyName.preferredWidth + _difficultyName.fontSize * 0.30f;
+        }
+
+        Vector2 at = _difficultyLevel.rectTransform.anchoredPosition;
+        _difficultyLevel.rectTransform.anchoredPosition =
+            new Vector2(right + DifficultyLineGap, at.y);
+    }
+
+    /// <summary>名字和等級之間留的縫。書寫體的出鋒已經扣掉了，這是純粹的字距。</summary>
+    private const float DifficultyLineGap = 8f;
+
+    /// <summary>首字大寫、其餘小寫。非拉丁的難度名原樣送回去。</summary>
+    private static string TitleCase(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        string trimmed = value.Trim();
+        if (trimmed.Length == 0) return string.Empty;
+        return char.ToUpperInvariant(trimmed[0]) + trimmed.Substring(1).ToLowerInvariant();
     }
 
     /// <summary>
@@ -3148,8 +3279,12 @@ public class GameBackgroundManager : MonoBehaviour
             bool hasDifficulty = gameplayDifficultyText != null &&
                                  !string.IsNullOrEmpty(gameplayDifficultyText.text);
             _difficultyViewport.gameObject.SetActive(
-                _difficultyBadge == null && visible && hasDifficulty);
+                _difficultyName == null && visible && hasDifficulty);
         }
+
+        // 卡剛顯示出來的那一次要重量一次：上一次量的時候文字物件還沒啟用，
+        // ForceMeshUpdate 不做事，等級是照退路擺的。
+        if (visible) PackDifficultyLine();
     }
 
     private void EnsureSongTitlePresentation()

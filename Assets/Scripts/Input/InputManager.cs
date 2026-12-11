@@ -1,4 +1,4 @@
-
+﻿
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.Controls;
@@ -22,6 +22,7 @@ public class InputManager : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("inputMgr");
         var kb = Keyboard.current;
         if (kb == null) return;
 

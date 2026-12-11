@@ -77,6 +77,7 @@ public class GamePauseManager : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("pauseMgr");
 #if ENABLE_INPUT_SYSTEM
         try { if (Mouse.current != null && Mouse.current.rightButton.wasPressedThisFrame) ShowPauseOverlay(); }
         catch { }

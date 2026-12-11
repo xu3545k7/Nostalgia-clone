@@ -1,5 +1,6 @@
 ﻿using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.UI;
 using TMPro;
 using System.Text;
 
@@ -8,7 +9,7 @@ using System.Text;
 /// then switches to a computed BPM derived from `Chart.beat_timings` per-measure.
 /// Attach this to a GameObject in the scene and assign a TextMeshProUGUI in the Inspector.
 /// </summary>
-public class BpmDisplay : MonoBehaviour
+public partial class BpmDisplay : MonoBehaviour
 {
     [Tooltip("Assign a TextMeshProUGUI to display the BPM")]
     public TextMeshProUGUI bpmText;
@@ -42,12 +43,35 @@ public class BpmDisplay : MonoBehaviour
     private bool lastSpeedWarning;
     /// <summary>目前印在畫面上的「等一下的 BPM」。0 ＝ 沒有預告。</summary>
     private int lastPendingBpm;
-    private int lastPendingTimeMs;
     private int lastPendingDirection;
+
+    /// <summary>整首歌的變速點，照時間排好、游標只往前走。</summary>
+    private readonly BpmChangeQueue changeQueue = new BpmChangeQueue();
+    private readonly List<BpmChangeQueue.Cue> cueScratch =
+        new List<BpmChangeQueue.Cue>();
+    private readonly List<SongSelectionManager.AudioSpeedEvent> speedScratch =
+        new List<SongSelectionManager.AudioSpeedEvent>();
+    /// <summary>排程是照這兩個數量建的；對不上就重建。-1 ＝ 一定要重建。</summary>
+    private int queuedTempoCount = -1;
+    private int queuedSpeedCount = -1;
+    /// <summary>這一輪剛剛越過的變速點；<c>int.MinValue</c> ＝ 沒有。</summary>
+    private int justCrossedAtMs = int.MinValue;
+    /// <summary>閃爍是什麼時候開始的（實際時間）。負數 ＝ 沒在閃。</summary>
+    private float flashStart = -1f;
+    private float flashLength = FlashSeconds;
+    private float flashAlpha = 1f;
+    /// <summary>最後越過的那一筆，和它的「再留一個小節」到什麼時候。</summary>
+    private int crossedDirection;
+    private float crossedKeepUntilMs;
 
     // ── 預告牌（BPM 左邊那一塊）和交接動畫 ──────────────────────────────
     private TextMeshProUGUI pendingText;
-    private BpmChangeFrame pendingFrame;
+    /// <summary>同一組數字的上半，蓋在本體上 —— 金屬那條硬邊交界。</summary>
+    private TextMeshProUGUI pendingSheen;
+    /// <summary>把 <see cref="pendingSheen"/> 切在交界線上的那個遮罩。</summary>
+    private RectMask2D pendingSheenMask;
+    /// <summary>兩層描邊現在是什麼顏色。設一次就夠，不要每幀打材質。</summary>
+    private Color pendingGildLow, pendingGildHigh;
     private BpmChangeArrow pendingArrow;
     private int pendingTextValue;
     private float pendingDigitsMinX, pendingDigitsMaxX;
@@ -65,9 +89,6 @@ public class BpmDisplay : MonoBehaviour
     /// <summary>鎖最晚活到什麼時候（不受 <see cref="FinishHandover"/> 延長）。</summary>
     private float overrideHardLimit;
 
-    /// <summary>白框和數字之間留多少，以數字高為單位。</summary>
-    private const float PlatePadX = 0.34f;
-    private const float PlatePadY = 0.26f;
     /// <summary>預告牌、三角形、BPM 標籤三者之間的間距，以數字高為單位。</summary>
     private const float PlateGap = 0.40f;
     /// <summary>三角形多高，以數字高為單位。</summary>
@@ -85,14 +106,93 @@ public class BpmDisplay : MonoBehaviour
     /// </remarks>
     private const float HandoverHoldSeconds = 1.8f;
 
-    /// <summary>變快：淺藍。</summary>
-    private static readonly Color FasterTint = new Color(0.624f, 0.831f, 0.925f, 1f);
-    /// <summary>變慢：紅。</summary>
-    private static readonly Color SlowerTint = new Color(0.855f, 0.396f, 0.424f, 1f);
-    /// <summary>落地之後就是一般讀數的顏色。</summary>
-    private static readonly Color SettledTint = new Color(0.961f, 0.910f, 0.788f, 1f);
-    /// <summary>白框。偏暖的白，純白在這一套金／羊皮紙的配色裡會跳出來。</summary>
-    private static readonly Color PlateFrameTint = new Color(0.953f, 0.937f, 0.898f, 1f);
+    /// <summary>金屬的上下兩半在數字高度的幾成交界。這條線同時是倒數計時。</summary>
+    /// <remarks>
+    /// **金屬就是這條硬邊。** 拋光的金屬把環境反射成上下兩半 —— 上半是天空
+    /// （亮）、下半是地面（暗），而兩者之間在平面上是一條**不過渡**的線。把它
+    /// 抹成平滑的漸層，同一組顏色立刻讀成塑膠或是一團霧。
+    ///
+    /// **而它會動，動的那件事就是資訊。** 預告掛上來的那一刻整顆數字都在暗
+    /// 部（交界在字的頂上），隨著變速點逼近，交界一路往下走、把陰影推出去；
+    /// 推到底就是變速點，交接動畫同一刻開始演。玩家不用數小節就知道還有多
+    /// 久 —— 而且不必為此多畫一條進度條：這條線本來就在那裡。
+    ///
+    /// 兩端各留 <see cref="SheenMargin"/>：交界停在字的正上緣時，上面那一層
+    /// 的**描邊**（金框往外長）還會露出一截；停在正下緣時同理，金框的下緣會
+    /// 被切平。多走一點點，兩頭才乾淨。
+    /// </remarks>
+    private const float SheenMargin = 0.14f;
+
+    /// <summary>金屬漸層算色用的交界位置 —— 兩端要夾住，不然外插會爆掉。</summary>
+    /// <remarks>
+    /// 兩層的端點是從「交界上是哪個顏色」反推出來的（見 <see cref="Extend"/>），
+    /// 所以交界貼到 0 或 1 的時候那條直線會被除以一個趨近零的數。夾住之後算
+    /// 出來的是看不見的那一層（它已經被遮罩整個切掉了），所以夾了也沒差。
+    /// </remarks>
+    private const float SheenSolveMin = 0.08f;
+    private const float SheenSolveMax = 0.92f;
+
+    /// <summary>變速點前多久開始閃。</summary>
+    /// <remarks>
+    /// 兩次下沉，所以一次約 0.55 秒 —— 再短會讀成畫面閃一下故障，再長就不像
+    /// 催促。算的是**實際時間**不是歌曲時間：整首放慢的時候，玩家眼睛看到的
+    /// 節奏不該跟著慢下來。
+    /// </remarks>
+    private const float FlashSeconds = 1.1f;
+
+    /// <summary>閃到最暗剩多少。不收到 0 —— 全黑會讀成「這個數字沒了」。</summary>
+    private const float FlashFloor = 0.16f;
+
+    /// <summary>金框多粗（TMP 的描邊寬度，0~1）。</summary>
+    private const float GildWidth = 0.22f;
+
+    /// <summary>
+    /// 變快：藍。四個端點 —— 字的下緣、交界下、交界上、字的上緣。
+    /// </summary>
+    /// <remarks>
+    /// **為什麼非得兩層加一個遮罩。** 一個字元在 TMP 的網格裡就是一個四邊形、
+    /// 四個頂點，所以筆畫裡的顏色只能在字的下緣和上緣之間**線性**內插；三段式
+    /// 的漸層會被內插掉，硬邊更畫不出來。所以交界以下是本體那一層，以上是
+    /// <see cref="pendingSheen"/> 蓋上去的，切在交界線上。
+    ///
+    /// **試過、否決掉的做法：疊一層往上挪一點的亮色字。** 那一層會被本體自己
+    /// 的**描邊**吃掉 —— 描邊往外長，挪一個多像素正好落在描邊底下；挪到看得見
+    /// 就變成描邊外一圈白邊，讀起來是發光不是受光。
+    ///
+    /// **亮部不是「同一個藍調亮」。** 金屬的高光帶的是光源的顏色而不是自己的
+    /// 顏色（非金屬才相反），所以交界上那一格是往冷白走，不是把藍乘大 —— 只
+    /// 調亮會得到螢光藍，看起來是在發光而不是在反光。
+    /// </remarks>
+    private static readonly Color FasterFoot = new Color(0.047f, 0.102f, 0.200f, 1f);
+    private static readonly Color FasterBreakLow = new Color(0.192f, 0.357f, 0.580f, 1f);
+    private static readonly Color FasterBreakHigh = new Color(0.706f, 0.886f, 1f, 1f);
+    private static readonly Color FasterTop = new Color(0.310f, 0.502f, 0.714f, 1f);
+
+    /// <summary>變慢：紅。同一套四個端點。</summary>
+    private static readonly Color SlowerFoot = new Color(0.169f, 0.051f, 0.051f, 1f);
+    private static readonly Color SlowerBreakLow = new Color(0.502f, 0.184f, 0.184f, 1f);
+    private static readonly Color SlowerBreakHigh = new Color(1f, 0.741f, 0.694f, 1f);
+    private static readonly Color SlowerTop = new Color(0.675f, 0.310f, 0.294f, 1f);
+
+    /// <summary>金框 —— 它就是數字的描邊。上半亮、下半暗，跟著交界線分。</summary>
+    /// <remarks>
+    /// 描邊的顏色是**材質**上的一個值，整顆字只能有一個；而這裡正好已經為了
+    /// 硬邊切成上下兩層，所以一層給一個顏色，金框就跟著受光了，不用多畫任何
+    /// 東西。
+    /// </remarks>
+    private static readonly Color GildLow = new Color(0.447f, 0.306f, 0.110f, 1f);
+    private static readonly Color GildHigh = new Color(1f, 0.871f, 0.588f, 1f);
+
+    /// <summary>主讀數的漸層。比牌子上那一組淺 —— 它底下沒有金屬牌，只有背景。</summary>
+    /// <remarks>
+    /// 這一顆是整局都在畫面上的那個數字，而且背後是曲繪或背景影片（亮暗不受
+    /// 控）。拿牌子那一組深色去套會讓它整體變暗，比原本的平塗米色還難讀；所以
+    /// 下緣只壓到中銅、上緣保持象牙白，漸層的幅度拿來當質感、不拿來當對比。
+    /// </remarks>
+    private static readonly Color ReadoutFoot = MetalDigits.ReadoutFoot;
+    private static readonly Color ReadoutHead = MetalDigits.ReadoutHead;
+    /// <summary>交接收尾時描邊要收到這個色 —— 就是主讀數的描邊。</summary>
+    private static readonly Color ReadoutOutline = MetalDigits.ReadoutOutline;
     // reusable temporary list to avoid per-call allocations when computing deltas
     private List<int> reusableIntList = new List<int>(16);
     // reusable StringBuilder for debug output to avoid allocations when debug enabled
@@ -216,6 +316,7 @@ public class BpmDisplay : MonoBehaviour
         bpmText.fontSizeMax = targetSize;
         bpmText.characterSpacing = 0f;
         bpmText.wordSpacing = 0f;
+        ApplyMetalShadow(bpmText, 0.45f, -0.45f, 0.62f);
         if (!insideUnifiedPanel)
         {
             bpmText.rectTransform.sizeDelta = new Vector2(
@@ -241,6 +342,7 @@ public class BpmDisplay : MonoBehaviour
         bpmText.enableAutoSizing = true;
         bpmText.fontSizeMin = 28f;
         bpmText.fontSizeMax = 64f;
+        ApplyMetalShadow(bpmText, 0.55f, -0.55f, 0.70f);
     }
 
     /// <summary>
@@ -268,7 +370,8 @@ public class BpmDisplay : MonoBehaviour
     /// 顏色寫在數字自己的 <c>&lt;color&gt;</c> 標籤裡，不用 <c>overrideColorTags</c>：
     /// 後者會把整塊（含 TIME SIGNATURE／BPM 兩個標籤）一起上色。
     /// </remarks>
-    private static string FormatBpmText(string timeSignature, int bpm, float valueAlpha)
+    private static string FormatBpmText(string timeSignature, int bpm,
+        float valueAlpha, float tsAlpha)
     {
         string ts = string.IsNullOrWhiteSpace(timeSignature) ? "-" : timeSignature;
         string bpmValue = bpm > 0 ? bpm.ToString() : "-";
@@ -277,12 +380,26 @@ public class BpmDisplay : MonoBehaviour
         string fade = valueAlpha >= 0.999f
             ? string.Empty
             : $"<alpha=#{Mathf.RoundToInt(Mathf.Clamp01(valueAlpha) * 255f):X2}>";
+        // 拍號交接時也要淡出。**alpha 標籤是沿用到字串結尾的**（size 和 color
+        // 有自己的結束標籤，alpha 沒有），所以用完要立刻寫回 FF，不然下一行的
+        // BPM 會跟著一起淡。
+        string tsFade = tsAlpha >= 0.999f
+            ? string.Empty
+            : $"<alpha=#{Mathf.RoundToInt(Mathf.Clamp01(tsAlpha) * 255f):X2}>";
         // 字級是絕對點數，不隨 fontSize 縮放 —— 要改大小就得改這裡。
         //
         // 兩個標籤（TIME SIGNATURE／BPM）是說明不是讀數，壓到最小還讀得出就好。
         // 數字從 58 降到 44：這一塊現在貼在分數下面，而分數是 48 —— 比分數大的
         // 速度值會把視線先拉到這裡，但這一局真正要看的是分數。
-        return $"<size=15><color=#D9BC76>TIME SIGNATURE</color>  {ts}</size>\n" +
+        // 拍號從 15 放大到 30（2026-12-06 使用者：「拍號放大一點」）。
+        //
+        // **標籤留在 15。** 放大的是讀數不是說明 —— 兩個一起放大只是把整塊變大，
+        // 讀的順序不會變。30 是 BPM（44）的七成：拍號比速度次要，但它現在也是
+        // 一個會變、會預告的讀數，不能再是一行附註。
+        //
+        // 這一行變高會把 BPM 那一行往下推（整塊是從上緣往下長的）。
+        return $"<size=15><color=#D9BC76>TIME SIGNATURE</color></size>  " +
+               $"<size=30><color=#F5E8C9>{tsFade}{ts}</color><alpha=#FF></size>\n" +
                $"<size=18><color=#D9BC76>BPM</color></size>  " +
                $"<size=44><color=#F5E8C9>{fade}{bpmValue}</color></size>";
     }
@@ -305,12 +422,14 @@ public class BpmDisplay : MonoBehaviour
     /// 位移只有水平一個方向：兩個數字本來就在同一條基線上，讓它「橫著滑過去」
     /// 比走一條斜線更像同一個東西換了位置。
     /// </remarks>
-    private float UpdatePendingVisual(int pendingBpm, int direction, float now)
+    private float UpdatePendingVisual(int pendingBpm, int direction, float now,
+        float warnProgress, int bars)
     {
         bool moving = handover == HandoverPhase.Moving;
         if ((pendingBpm <= 0 && !moving) || bpmText == null)
         {
             ShowPending(false);
+            ShowCountdown(bpmCountdown, false);
             return 1f;
         }
 
@@ -322,10 +441,12 @@ public class BpmDisplay : MonoBehaviour
         {
             if (moving) FinishHandover(now);
             ShowPending(false);
+            ShowCountdown(bpmCountdown, false);
             return 1f;
         }
 
-        EnsurePendingPlate();
+        EnsurePendingLayers();
+        EnsureCountdown(bpmCountdown, "BpmCountdown");
         if (pendingText == null)
         {
             if (moving) FinishHandover(now);
@@ -337,30 +458,37 @@ public class BpmDisplay : MonoBehaviour
         {
             if (moving) FinishHandover(now);
             ShowPending(false);
+            ShowCountdown(bpmCountdown, false);
             return 1f;
         }
         if (pendingTextValue != shown || pendingDigitsHeight <= 0.01f)
         {
             pendingTextValue = shown;
-            pendingText.SetText(shown.ToString());
+            string digits = shown.ToString();
+            pendingText.SetText(digits);
             pendingText.ForceMeshUpdate();
+            if (pendingSheen != null)
+            {
+                pendingSheen.SetText(digits);
+                pendingSheen.ForceMeshUpdate();
+            }
             MeasurePendingDigits();
         }
         if (pendingDigitsHeight <= 0.01f)
         {
             if (moving) FinishHandover(now);
             ShowPending(false);
+            ShowCountdown(bpmCountdown, false);
             return 1f;
         }
 
         // 預告的字高跟著讀數走：兩邊都是量出來的，所以字級哪天改了也不用重調。
         float scale = digitHeight / pendingDigitsHeight;
-        float padX = pendingDigitsHeight * PlatePadX * scale;
         float gap = digitHeight * PlateGap;
         float arrowHeight = digitHeight * PlateArrowHeight;
         float arrowWidth = arrowHeight * 0.92f;
         float arrowRight = labelLeft - gap;
-        float homeRight = arrowRight - arrowWidth - gap - padX;
+        float homeRight = arrowRight - arrowWidth - gap;
 
         float move = 0f, frameFade = 1f, valueAlpha = 1f;
         if (moving)
@@ -368,7 +496,7 @@ public class BpmDisplay : MonoBehaviour
             float t = Mathf.Clamp01((now - handoverStart) / HandoverSeconds);
             // 位置用 ease-out：一開始就有速度，到位的時候收住。
             move = 1f - Mathf.Pow(1f - t, 3f);
-            // 框和三角形先走 —— 它們是「還沒發生」的標記，數字還在路上就該退場。
+            // 三角形先走 —— 它是「還沒發生」的標記，數字還在路上就該退場。
             frameFade = 1f - Mathf.Clamp01(t / 0.55f);
             // 舊讀數要在新值蓋上來之前淡乾淨，不然兩個數字會有一段互相疊著。
             valueAlpha = 1f - Mathf.Clamp01(t / 0.70f);
@@ -383,36 +511,38 @@ public class BpmDisplay : MonoBehaviour
             centreY - pendingDigitsCentreY * scale,
             0f);
 
-        Color tint = direction < 0 ? SlowerTint : FasterTint;
-        if (moving) tint = Color.Lerp(lastPendingDirection < 0 ? SlowerTint : FasterTint,
-                                      SettledTint, move);
-        pendingText.color = tint;
+        // **金屬和金框都在數字身上。** 牌子那一版（一塊藍面＋內側一圈長方形
+        // 金框）被否掉了：框要框在數字上。所以藍色金屬現在是字面本身，金框是
+        // 它的描邊。
+        //
+        // 交界以下是本體這一層，以上是 pendingSheen 蓋上去的 —— 一個字元在
+        // TMP 的網格裡只有四個頂點，筆畫裡的顏色只能線性內插，硬邊非得靠兩層
+        // 加一個切在交界線上的遮罩不可（見 FasterFoot 的註解）。
+        // 交界的位置就是倒數：1 ＝ 剛掛上來（整顆暗）、0 ＝ 變速點（整顆亮）。
+        // 交接開始之後它已經到底了，鎖在底下不要再回頭。
+        float sweep = moving ? 1f : Mathf.Clamp01(warnProgress);
+        float breakAt = Mathf.Lerp(1f + SheenMargin, -SheenMargin, sweep);
+        Color foot, head, sheenFoot, sheenHead, lowGild, highGild;
+        MetalRamp((moving ? lastPendingDirection : direction) < 0, move, breakAt,
+            out foot, out head, out sheenFoot, out sheenHead,
+            out lowGild, out highGild);
+        GildDigits(pendingText, int.MaxValue, foot, head);
+        SetOutlineTint(pendingText, ref pendingGildLow, lowGild);
 
-        if (pendingFrame != null)
+        if (pendingSheen != null && pendingSheenMask != null)
         {
-            // 框掛在數字底下當小孩，所以它自己會跟著移動和縮放。
-            RectTransform frame = pendingFrame.rectTransform;
-            float padLocalX = pendingDigitsHeight * PlatePadX;
-            // **框的上緣不能頂到上面那一行。** 兩行的行高是 TMP 照各自最大的字
-            // 算出來的，這裡不去猜 —— 直接問第一行的底在哪，框就停在它下面。
-            float padWorldY = pendingDigitsHeight * PlatePadY * scale;
-            if (ceilingY < float.MaxValue)
-            {
-                float headroom = ceilingY - (centreY + digitHeight * 0.5f) - 2f;
-                padWorldY = Mathf.Clamp(Mathf.Min(padWorldY, headroom),
-                    digitHeight * 0.10f, padWorldY);
-            }
-            float padLocalY = padWorldY / Mathf.Max(0.0001f, scale);
-            frame.sizeDelta = new Vector2(
-                pendingDigitsMaxX - pendingDigitsMinX + padLocalX * 2f,
-                pendingDigitsHeight + padLocalY * 2f);
-            frame.localPosition = new Vector3(
-                (pendingDigitsMinX + pendingDigitsMaxX) * 0.5f, pendingDigitsCentreY, 0f);
-            Color frameColour = PlateFrameTint;
-            frameColour.a = frameFade;
-            pendingFrame.color = frameColour;
-            if (pendingFrame.gameObject.activeSelf != frameFade > 0.01f)
-                pendingFrame.gameObject.SetActive(frameFade > 0.01f);
+            // 交界線在整組數字的同一個高度上，所以遮罩只管縱向 —— 橫向放得
+            // 夠寬，數字交接時滑過去也不會被切到，遮罩本身一格都不用動。
+            float breakY = rect.localPosition.y +
+                (pendingDigitsCentreY + (breakAt - 0.5f) * pendingDigitsHeight) * scale;
+            RectTransform maskRect = pendingSheenMask.rectTransform;
+            maskRect.localPosition = new Vector3(0f, breakY, 0f);
+            RectTransform sheen = pendingSheen.rectTransform;
+            sheen.localScale = rect.localScale;
+            sheen.localPosition = new Vector3(rect.localPosition.x,
+                rect.localPosition.y - breakY, 0f);
+            GildDigits(pendingSheen, int.MaxValue, sheenFoot, sheenHead);
+            SetOutlineTint(pendingSheen, ref pendingGildHigh, highGild);
         }
 
         if (pendingArrow != null)
@@ -426,7 +556,16 @@ public class BpmDisplay : MonoBehaviour
                 pendingArrow.gameObject.SetActive(frameFade > 0.01f);
         }
 
+        // 「剩餘 N 小節」擺在預告值的正下方。這是整塊的最後一行，底下沒有別的
+        // 東西，所以不用地板（拍號那一邊要，見 PlaceCountdown）。
+        PlaceCountdown(bpmCountdown, moving ? 0 : bars,
+            rect.localPosition.x + (pendingDigitsMinX + pendingDigitsMaxX) * 0.5f * scale,
+            rect.localPosition.y + (pendingDigitsCentreY - pendingDigitsHeight * 0.5f) * scale,
+            digitHeight, float.MinValue);
+
         if (!pendingText.gameObject.activeSelf) pendingText.gameObject.SetActive(true);
+        if (pendingSheenMask != null && !pendingSheenMask.gameObject.activeSelf)
+            pendingSheenMask.gameObject.SetActive(true);
         return valueAlpha;
     }
 
@@ -440,6 +579,10 @@ public class BpmDisplay : MonoBehaviour
     /// </remarks>
     private void BeginHandover(int fromBpm, int toBpm, float now, float songNowMs)
     {
+        // 閃完了，接下來是交接 —— alpha 要還回去，不然數字會在半透明的狀態
+        // 下滑過去。
+        flashStart = -1f;
+        UpdatePendingFlash(now);
         handover = HandoverPhase.Moving;
         handoverStart = now;
         handoverFromBpm = fromBpm > 0 ? fromBpm : toBpm;
@@ -478,6 +621,7 @@ public class BpmDisplay : MonoBehaviour
     {
         handover = HandoverPhase.None;
         ShowPending(false);
+        ShowCountdown(bpmCountdown, false);
         overrideUntil = Mathf.Max(overrideUntil, now + HandoverHoldSeconds);
         if (overrideHardLimit > 0f)
             overrideUntil = Mathf.Min(overrideUntil, overrideHardLimit);
@@ -487,8 +631,9 @@ public class BpmDisplay : MonoBehaviour
     {
         if (pendingText != null && pendingText.gameObject.activeSelf != show)
             pendingText.gameObject.SetActive(show);
-        if (pendingFrame != null && pendingFrame.gameObject.activeSelf != show)
-            pendingFrame.gameObject.SetActive(show);
+        if (pendingSheenMask != null &&
+            pendingSheenMask.gameObject.activeSelf != show)
+            pendingSheenMask.gameObject.SetActive(show);
         if (pendingArrow != null && pendingArrow.gameObject.activeSelf != show)
             pendingArrow.gameObject.SetActive(show);
     }
@@ -550,56 +695,43 @@ public class BpmDisplay : MonoBehaviour
         pendingDigitsHeight = maxY - minY;
     }
 
-    private void EnsurePendingPlate()
+    private void EnsurePendingLayers()
     {
         if (pendingText != null || bpmText == null) return;
         try
         {
-            var host = new GameObject("BpmPendingPlate", typeof(RectTransform));
-            host.layer = bpmText.gameObject.layer;
-            RectTransform rect = host.GetComponent<RectTransform>();
-            rect.SetParent(bpmText.rectTransform, false);
-            rect.anchorMin = new Vector2(0.5f, 0.5f);
-            rect.anchorMax = new Vector2(0.5f, 0.5f);
-            rect.pivot = new Vector2(0.5f, 0.5f);
-            rect.sizeDelta = new Vector2(220f, 80f);
-
-            pendingText = host.AddComponent<TextMeshProUGUI>();
-            // 字型和描邊照抄主讀數，不然它讀起來是別的系統印上去的東西。
-            if (bpmText.font != null) pendingText.font = bpmText.font;
-            pendingText.fontSize = 44f;
-            pendingText.fontStyle = bpmText.fontStyle;
-            pendingText.alignment = TextAlignmentOptions.Midline;
-            pendingText.textWrappingMode = TextWrappingModes.NoWrap;
-            pendingText.overflowMode = TextOverflowModes.Overflow;
-            pendingText.enableAutoSizing = false;
-            pendingText.raycastTarget = false;
-            pendingText.maskable = false;
-            pendingText.richText = false;
-            // outlineWidth 的 setter 會直接去動 fontMaterial，字型還沒解析好時
-            // 那是 null —— 先確認材質在，再描邊。
-            if (pendingText.fontSharedMaterial != null)
-            {
-                pendingText.outlineWidth = bpmText.outlineWidth;
-                pendingText.outlineColor = bpmText.outlineColor;
-            }
+            pendingText = NewDigitLayer("BpmPendingValue", GildLow);
+            // 顏色全部寫在頂點上（見 GildDigits），所以這一顆的本色要是白的 ——
+            // TMP 會把本色乘進頂點顏色裡，留著原本的米色會讓金屬的亮部偏黃。
+            pendingText.color = Color.white;
+            ApplyMetalShadow(pendingText, 0.60f, -0.60f, 0.78f);
             pendingText.SetText("0");
             pendingText.ForceMeshUpdate();
 
-            var frameHost = new GameObject("Frame", typeof(RectTransform));
-            frameHost.layer = host.layer;
-            RectTransform frameRect = frameHost.GetComponent<RectTransform>();
-            frameRect.SetParent(rect, false);
-            frameRect.anchorMin = new Vector2(0.5f, 0.5f);
-            frameRect.anchorMax = new Vector2(0.5f, 0.5f);
-            frameRect.pivot = new Vector2(0.5f, 0.5f);
-            pendingFrame = frameHost.AddComponent<BpmChangeFrame>();
-            pendingFrame.color = PlateFrameTint;
-            pendingFrame.raycastTarget = false;
-            pendingFrame.maskable = false;
+            // **高光層要排在本體後面建**：uGUI 的畫面順序就是階層順序，而
+            // 蓋在上面的那一層得畫在後面。遮罩掛在它爸爸身上，所以又多一
+            // 層物件 —— RectMask2D 切的是自己的 rect，切不到自己身上。
+            var maskHost = new GameObject("BpmPendingSheen", typeof(RectTransform));
+            maskHost.layer = bpmText.gameObject.layer;
+            RectTransform maskRect = maskHost.GetComponent<RectTransform>();
+            maskRect.SetParent(bpmText.rectTransform, false);
+            maskRect.anchorMin = new Vector2(0.5f, 0.5f);
+            maskRect.anchorMax = new Vector2(0.5f, 0.5f);
+            // 底邊對齊交界線，往上是整片亮的那一半。
+            maskRect.pivot = new Vector2(0.5f, 0f);
+            maskRect.sizeDelta = new Vector2(4000f, 2000f);
+            pendingSheenMask = maskHost.AddComponent<RectMask2D>();
+
+            pendingSheen = NewDigitLayer("Digits", GildHigh, maskRect);
+            // 遮罩只對 maskable 的圖形有用 —— 這是這一層和本體唯一不同的
+            // 設定，關掉的話硬邊會整個消失（而且是悄悄消失）。
+            pendingSheen.maskable = true;
+            pendingSheen.color = Color.white;
+            pendingSheen.SetText("0");
+            pendingSheen.ForceMeshUpdate();
 
             var arrowHost = new GameObject("BpmPendingArrow", typeof(RectTransform));
-            arrowHost.layer = host.layer;
+            arrowHost.layer = bpmText.gameObject.layer;
             RectTransform arrowRect = arrowHost.GetComponent<RectTransform>();
             arrowRect.SetParent(bpmText.rectTransform, false);
             arrowRect.anchorMin = new Vector2(0.5f, 0.5f);
@@ -609,7 +741,7 @@ public class BpmDisplay : MonoBehaviour
             // **尖端朝右。** 朝左（指著新值）試過，讀起來是反的：這個三角形
             // 旁邊就是要移過去的那個數字，而它等一下真的會往右走到讀數的位置
             // ——箭頭指的是那件事。指回自己那一格，等於在說「看這裡」，
-            // 可是那個數字本來就已經被白框框起來了。
+            // 可是那個數字本來就已經有一圈金框了。
             pendingArrow.PointsLeft = false;
             pendingArrow.color = new Color(0.851f, 0.737f, 0.463f, 1f);
             pendingArrow.raycastTarget = false;
@@ -621,9 +753,149 @@ public class BpmDisplay : MonoBehaviour
         }
         catch (System.Exception ex)
         {
-            try { BuildLogger.LogWarning($"[BpmDisplay] plate: {ex.Message}"); } catch { }
+            try { BuildLogger.LogWarning($"[BpmDisplay] pending layers: {ex.Message}"); } catch { }
         }
     }
+
+    /// <summary>
+    /// 變速點前最後一秒多，預告值閃兩下：淡出、回復、淡出、回復。
+    /// </summary>
+    /// <remarks>
+    /// **為什麼是改 CanvasRenderer 的 alpha，不是改顏色。** 顏色是寫在頂點上
+    /// 的（見 <see cref="GildDigits"/>），每幀改一次就等於每幀重傳一次網格顏
+    /// 色；而且 TMP 自己重建網格時會把它清掉，和漸層打架。<c>SetAlpha</c> 是
+    /// 渲染的時候乘上去的，一次呼叫、不碰網格、不配置記憶體 —— 所以它可以
+    /// 排在節流外面每幀跑。
+    ///
+    /// 形狀是 <c>cos</c> 兩個週期：從 1 開始，兩次沉到底，最後回到 1。最後
+    /// 那一次回復正好落在變速點上，交接動畫才有東西可以滑。
+    /// </remarks>
+    private void UpdatePendingFlash(float now)
+    {
+        float want = 1f;
+        if (flashStart >= 0f && pendingText != null &&
+            pendingText.gameObject.activeSelf)
+        {
+            float k = Mathf.Clamp01((now - flashStart) /
+                Mathf.Max(0.05f, flashLength));
+            float pulse = 0.5f * (1f + Mathf.Cos(k * Mathf.PI * 4f));
+            want = Mathf.Lerp(FlashFloor, 1f, pulse);
+        }
+        if (Mathf.Abs(want - flashAlpha) < 0.002f) return;
+        flashAlpha = want;
+        SetRendererAlpha(pendingText, want);
+        SetRendererAlpha(pendingSheen, want);
+        // 倒數跟著預告值一起閃：它們是同一個東西的兩個部分。
+        SetCountdownAlpha(bpmCountdown, want);
+        if (pendingArrow != null) pendingArrow.canvasRenderer.SetAlpha(want);
+    }
+
+    private static void SetRendererAlpha(TextMeshProUGUI text, float alpha)
+    {
+        if (text == null) return;
+        text.canvasRenderer.SetAlpha(alpha);
+    }
+
+    /// <summary>預告值的一層。字型照抄主讀數，描邊是這一層自己的金框。</summary>
+    private TextMeshProUGUI NewDigitLayer(string name, Color gild,
+        RectTransform parent = null, bool withOutline = true)
+    {
+        var host = new GameObject(name, typeof(RectTransform));
+        host.layer = bpmText.gameObject.layer;
+        RectTransform rect = host.GetComponent<RectTransform>();
+        rect.SetParent(parent != null ? parent : bpmText.rectTransform, false);
+        rect.anchorMin = new Vector2(0.5f, 0.5f);
+        rect.anchorMax = new Vector2(0.5f, 0.5f);
+        rect.pivot = new Vector2(0.5f, 0.5f);
+        rect.sizeDelta = new Vector2(220f, 80f);
+
+        var text = host.AddComponent<TextMeshProUGUI>();
+        // 字型照抄主讀數，不然它讀起來是別的系統印上去的東西。
+        if (bpmText.font != null) text.font = bpmText.font;
+        text.fontSize = 44f;
+        text.fontStyle = bpmText.fontStyle;
+        text.alignment = TextAlignmentOptions.Midline;
+        text.textWrappingMode = TextWrappingModes.NoWrap;
+        text.overflowMode = TextOverflowModes.Overflow;
+        text.enableAutoSizing = false;
+        text.raycastTarget = false;
+        text.maskable = false;
+        text.richText = false;
+        // outlineWidth 的 setter 會直接去動 fontMaterial，字型還沒解析好時
+        // 那是 null —— 先確認材質在，再描邊。
+        // **描邊會把材質複製一份出來，而複製出來的那一份不跟著字型圖集走。**
+        // 動態字型（中日韓那幾份是執行期建的）glyph 是用到才加進圖集的，加滿
+        // 一張就開新的一張（`isMultiAtlasTexturesEnabled`）。TMP 對共用材質會
+        // 自動分出對應的 sub-mesh，但對**複製出來的實例**不會 —— 落在第二張圖集
+        // 上的字會拿第一張去取樣，畫出來是別的字（見記憶 tmp-dynamic-atlas）。
+        // 所以要掛中日韓的那一層一律 withOutline: false。
+        if (withOutline && text.fontSharedMaterial != null)
+        {
+            // 比主讀數粗：這一圈不只是為了讀得出來，它本身就是那個金框。
+            // 再粗就開始吃掉筆畫中間的藍 —— 這個字級的筆畫只有五個像素寬。
+            text.outlineWidth = GildWidth;
+            text.outlineColor = gild;
+        }
+        return text;
+    }
+
+    /// <summary>
+    /// 現在這一刻，兩層字各要用哪一條漸層、哪一個描邊顏色。
+    /// </summary>
+    /// <remarks>
+    /// 四個端點（字下緣／交界下／交界上／字上緣）要換算成兩層各自的兩個端
+    /// 點，因為 <see cref="GildDigits"/> 是拿**整個字高**當 0 到 1 的。上面那一
+    /// 層只露出交界以上，所以它的「0 那一端」是外插出來的，看不到。
+    ///
+    /// <paramref name="move"/> 是交接動畫的進度：藍（或紅）要在數字滑到讀數位
+    /// 置的途中收成讀數自己的鎏金，不然會在到站那一幀直接跳色。連描邊一起收，
+    /// 金框才不會比字慢一拍。
+    /// </remarks>
+    private static void MetalRamp(bool slower, float move, float breakAt,
+        out Color foot, out Color head, out Color sheenFoot, out Color sheenHead,
+        out Color lowGild, out Color highGild)
+    {
+        Color low0 = slower ? SlowerFoot : FasterFoot;
+        Color low1 = slower ? SlowerBreakLow : FasterBreakLow;
+        Color high0 = slower ? SlowerBreakHigh : FasterBreakHigh;
+        Color high1 = slower ? SlowerTop : FasterTop;
+        lowGild = GildLow;
+        highGild = GildHigh;
+        if (move > 0.001f)
+        {
+            // 落地之後它就是讀數本人，所以收的目標是讀數那一條鎏金。
+            low0 = Color.Lerp(low0, ReadoutFoot, move);
+            Color readoutMid = Color.Lerp(ReadoutFoot, ReadoutHead,
+                Mathf.Clamp01(breakAt));
+            low1 = Color.Lerp(low1, readoutMid, move);
+            high0 = Color.Lerp(high0, readoutMid, move);
+            high1 = Color.Lerp(high1, ReadoutHead, move);
+            lowGild = Color.Lerp(lowGild, ReadoutOutline, move);
+            highGild = Color.Lerp(highGild, ReadoutOutline, move);
+        }
+        float solve = Mathf.Clamp(breakAt, SheenSolveMin, SheenSolveMax);
+        // 下面那一層：0 在字的下緣，low1 落在交界上。
+        foot = low0;
+        head = Extend(low0, 0f, low1, solve, 1f);
+        // 上面那一層：high0 落在交界上，high1 在字的上緣。
+        sheenFoot = Extend(high0, solve, high1, 1f, 0f);
+        sheenHead = high1;
+    }
+
+    // 金屬漸層、描邊、影子這三支搬去 MetalDigits 了（combo 和拍號也要用同一套，
+    // 見那支的說明）。這裡留四個轉接，呼叫端一個字都不用改。
+    private static void GildDigits(TextMeshProUGUI text, int lineIndex, Color foot, Color head)
+        => MetalDigits.Gild(text, lineIndex, foot, head);
+
+    private static void SetOutlineTint(TextMeshProUGUI text, ref Color cache, Color want)
+        => MetalDigits.SetOutlineTint(text, ref cache, want);
+
+    private static void ApplyMetalShadow(TextMeshProUGUI text, float offsetX, float offsetY,
+        float strength)
+        => MetalDigits.ApplyShadow(text, offsetX, offsetY, strength);
+
+    private static Color Extend(Color a, float ta, Color b, float tb, float t)
+        => MetalDigits.Extend(a, ta, b, tb, t);
 
     // compute median delta (ms) of first few beat timings; returns 0 if unavailable
     private float MedianDelta(System.Collections.Generic.List<int> beats)
@@ -646,6 +918,7 @@ public class BpmDisplay : MonoBehaviour
 
     void Update()
     {
+        using var _hp = HitchProbe.Measure("bpmDisp");
         // Ensure we have a reference to GameManager and detect chart changes so
         // the BPM display reinitializes when a new song is selected.
         bool chartChanged = false;
@@ -661,13 +934,20 @@ public class BpmDisplay : MonoBehaviour
             lastSpeedDirection = 0;
             lastSpeedWarning = false;
             lastPendingBpm = 0;
-            lastPendingTimeMs = 0;
             lastPendingDirection = 0;
+            changeQueue.Clear();
+            queuedTempoCount = -1;
+            queuedSpeedCount = -1;
+            justCrossedAtMs = int.MinValue;
+            crossedDirection = 0;
+            crossedKeepUntilMs = 0f;
+            flashStart = -1f;
             handover = HandoverPhase.None;
             overrideBpm = 0;
             overrideUntil = 0f;
             overrideHardLimit = 0f;
             ShowPending(false);
+            ResetTimeSigCue();
             referenceBeatIntervalMs = 0f;
             anchorBpm = 0f;
             detectedTimeSignatureChangeCount = -1;
@@ -703,8 +983,15 @@ public class BpmDisplay : MonoBehaviour
         // BPM/time-signature text is informational and cannot change meaningfully
         // 120 times per second. Throttling its string work avoids steady GC/TMP cost.
         float now = Time.unscaledTime;
+        // **閃爍要每幀跑，但它只動一個 alpha。** 節流是為了擋字串和網格那些
+        // 貴的工作；而 CanvasRenderer.SetAlpha 是渲染時乘上去的，不重建網格、
+        // 不配置記憶體。所以它排在節流**前面** —— 不然 20Hz 取樣的淡出會變成
+        // 一格一格跳。
+        UpdatePendingFlash(now);
+        UpdateTimeSigFlash(now);
         // 交接動畫要逐幀跑 —— 照 20Hz 的節流走，那段位移會變成一格一格跳。
-        if (!chartChanged && handover == HandoverPhase.None && now < nextUiRefreshTime) return;
+        if (!chartChanged && handover == HandoverPhase.None &&
+            tsHandover == HandoverPhase.None && now < nextUiRefreshTime) return;
         nextUiRefreshTime = now + UiRefreshInterval;
 
         if (!initialized)
@@ -733,26 +1020,25 @@ public class BpmDisplay : MonoBehaviour
                 newText = "BPM：\n(—)：-";
             }
 
-            // 還沒讀到譜面，當然也還不知道有沒有變速。
+            // 還沒讀到譜面，當然也還不知道有沒有變速或換拍號。
             ShowPending(false);
-            newText = FormatBpmText(headerTs, headerBpm > 0f ? Mathf.RoundToInt(headerBpm) : 0, 1f);
+            ResetTimeSigCue();
+            newText = FormatBpmText(headerTs,
+                headerBpm > 0f ? Mathf.RoundToInt(headerBpm) : 0, 1f, 1f);
             if (lastDisplayedText != newText)
             {
                 bpmText.SetText(newText);
                 bpmText.ForceMeshUpdate();
                 lastDisplayedText = newText;
             }
+            GildDigits(bpmText, int.MaxValue, ReadoutFoot, ReadoutHead);
+            MetalDigits.Gild(bpmText, 0, ReadoutFoot, ReadoutHead,
+            MetalDigits.Scope.WithSeparators);
             return;
         }
 
         // Primary BPM value from JSON (unscaled; audio speed is independent)
         float primaryBpm = chart.first_bpm;
-
-        // determine unit name for display (use effective subdivision)
-        string unitName = "beat";
-        if (effectiveBeatSubdivision == 3) unitName = "dotted-quarter";
-        else if (timeSigDenominator == 4) unitName = "quarter";
-        else if (effectiveBeatSubdivision > 1) unitName = $"subdiv x{effectiveBeatSubdivision}";
 
         // Compose two-line display as requested:
         // Time Signature：N/D\nBPM：value
@@ -763,7 +1049,6 @@ public class BpmDisplay : MonoBehaviour
         // 乘上播放倍率**之前**的那個值。預告要用它去推「等一下是多少」——
         // 拿已經乘過的顯示值再乘一次倍率，倍率就被算了兩遍。
         float rawBpm = primaryBpm;
-        string secondLine = $"BPM：{displayBpm}";
 
         // If playing, try to compute an instantaneous BPM from beat timings first.
         // Only fall back to chart.first_bpm when no computed/measure BPM is available (preferChartFirstBpm=true).
@@ -801,7 +1086,6 @@ public class BpmDisplay : MonoBehaviour
                 {
                     rawBpm = instBpm;
                     displayBpm = Mathf.RoundToInt(instBpm * speedFactor);
-                    secondLine = $"BPM：{displayBpm}";
                     wroteBpm = true;
                 }
                 else if (measureBpms != null && measureBpms.Count > 0)
@@ -812,7 +1096,6 @@ public class BpmDisplay : MonoBehaviour
                         float currentMeasureBpm = measureBpms[measureIndex];
                         rawBpm = currentMeasureBpm;
                         displayBpm = Mathf.RoundToInt(currentMeasureBpm * speedFactor);
-                        secondLine = $"BPM：{displayBpm}";
                         wroteBpm = true;
                     }
                 }
@@ -824,7 +1107,6 @@ public class BpmDisplay : MonoBehaviour
         {
             rawBpm = primaryBpm;
             displayBpm = Mathf.RoundToInt(primaryBpm * speedFactor);
-            secondLine = $"BPM：{displayBpm}";
             wroteBpm = true;
         }
         // Build the display text once and only update TMP when it changed to avoid allocations
@@ -832,12 +1114,18 @@ public class BpmDisplay : MonoBehaviour
         int speedDirection = 0;
         bool speedWarning = false;
         float pendingRawBpm = 0f;
+        float warnFromMs = 0f;
         float pendingFactor = speedFactor;
         int pendingTimeMs = 0;
         float songNowMs = conductor != null ? conductor.effectiveSongPosition : -1f;
         if (conductor != null)
             ResolveSpeedVisual(songNowMs, out speedDirection,
-                out speedWarning, out pendingRawBpm, out pendingFactor, out pendingTimeMs);
+                out speedWarning, out pendingRawBpm, out pendingFactor, out pendingTimeMs,
+                out warnFromMs);
+        else
+            // 沒有播放時鐘就沒有「剛剛越過」這回事。不清的話那個值會留到
+            // 下一次時鐘接回來，然後演一段早就過去的交接。
+            justCrossedAtMs = int.MinValue;
         // 速度事件（整首放慢放快）本身不改拍速，只改倍率 —— 那種情況下
         // pendingRawBpm 是 0，等一下的讀數就是現在這個拍速乘上新的倍率。
         int pendingBpm = 0;
@@ -849,12 +1137,16 @@ public class BpmDisplay : MonoBehaviour
             if (pendingBpm == displayBpm) pendingBpm = 0;
         }
 
-        // 預告值消失的那一幀就是越過變速點的那一幀 —— 接著開始交接。
-        // 條件寫得嚴一點：暫停、倒帶、換歌、重算拍點表都會讓預告值消失，
-        // 但那些都不是「剛剛越過」，不該放一段動畫。
-        if (handover == HandoverPhase.None && lastPendingBpm > 0 && pendingBpm == 0 &&
-            conductor != null && conductor.isActive && lastPendingTimeMs > 0 &&
-            songNowMs >= lastPendingTimeMs && songNowMs - lastPendingTimeMs <= 600f)
+        // **越過變速點是排程說的，不是猜的。** 以前這裡的條件是「預告值在這
+        // 一幀消失了」—— 可是暫停、倒帶、換歌、重算拍點表都會讓它消失，所以
+        // 後面還得掛一串條件去擋。現在 changeQueue 會在越過的那一刻吐出那一
+        // 筆（而且照順序、一次一筆），這裡只要決定「要不要演」。
+        //
+        // 還是要擋兩件事：跳段跳過去的（離變速點太遠）不演，以及本來就沒在
+        // 預告的（lastPendingBpm 是 0，例如新舊值四捨五入成同一個數字）不演。
+        if (handover == HandoverPhase.None && justCrossedAtMs != int.MinValue &&
+            lastPendingBpm > 0 && conductor != null && conductor.isActive &&
+            songNowMs - justCrossedAtMs <= 600f)
         {
             BeginHandover(lastDisplayedBpm > 0 ? lastDisplayedBpm : displayBpm,
                 lastPendingBpm, now, songNowMs);
@@ -873,38 +1165,85 @@ public class BpmDisplay : MonoBehaviour
             else displayBpm = overrideBpm;
         }
 
-        float valueAlpha = 1f;
-        try { valueAlpha = UpdatePendingVisual(pendingBpm, speedDirection, now); }
+        // **陰影就是倒數計時。** 預告掛上來的時候整顆數字都在暗部，隨著變速
+        // 點逼近，亮的那一半從上往下把陰影推走；推到底（1）就是變速點，交接
+        // 動畫同一刻開始演。玩家不用去數小節就知道還有多久。
+        float warnProgress = 1f;
+        if (pendingBpm > 0 && pendingTimeMs > warnFromMs + 1f)
+            warnProgress = Mathf.Clamp01(
+                (songNowMs - warnFromMs) / (pendingTimeMs - warnFromMs));
+
+        // 剩幾秒就開始閃。長度就是「剩下的實際時間」，所以最後一次回復正好
+        // 落在變速點上，交接動畫接著演。
+        if (pendingBpm > 0 && handover == HandoverPhase.None)
+        {
+            float speed = Mathf.Max(0.01f, pendingFactor);
+            float remainReal = (pendingTimeMs - songNowMs) / 1000f / speed;
+            if (flashStart < 0f && remainReal > 0f && remainReal <= FlashSeconds)
+            {
+                flashStart = now;
+                flashLength = Mathf.Max(0.2f, remainReal);
+            }
+        }
+        else
+        {
+            flashStart = -1f;
+        }
+
+        // 「剩餘 N 小節」。預告窗就是變速點往前四小節，所以小節長度不用重算 ——
+        // 直接從窗的長度反推（見 BarsUntil）。
+        int bars = pendingBpm > 0 && pendingTimeMs > warnFromMs + 1f
+            ? BarsUntil(pendingTimeMs, songNowMs, warnFromMs)
+            : 0;
+
+        // 換拍號走自己一套排程和預告。放在這裡是因為它要吃最終的 tsText
+        // （動態查出來的那一個），而且交接時要把讀數換回舊的那個拍號。
+        float tsAlpha = 1f;
+        try { tsAlpha = UpdateTimeSigCue(ref tsText, songNowMs, now, speedFactor); }
         catch (System.Exception ex)
         {
-            try { BuildLogger.LogWarning($"[BpmDisplay] plate: {ex.Message}"); } catch { }
+            try { BuildLogger.LogWarning($"[BpmDisplay] time-sig cue: {ex.Message}"); } catch { }
+        }
+
+        float valueAlpha = 1f;
+        try { valueAlpha = UpdatePendingVisual(pendingBpm, speedDirection, now, warnProgress, bars); }
+        catch (System.Exception ex)
+        {
+            try { BuildLogger.LogWarning($"[BpmDisplay] pending layers: {ex.Message}"); } catch { }
         }
         if (pendingBpm > 0)
         {
-            lastPendingTimeMs = pendingTimeMs;
             lastPendingDirection = speedDirection;
         }
         lastPendingBpm = pendingBpm;
 
         if (displayBpm != lastDisplayedBpm || tsText != lastDisplayedTs ||
-            handover == HandoverPhase.Moving ||
+            handover == HandoverPhase.Moving || tsHandover == HandoverPhase.Moving ||
             speedDirection != lastSpeedDirection || speedWarning != lastSpeedWarning)
         {
             if (enableDebug &&
                 (speedDirection != lastSpeedDirection ||
                  speedWarning != lastSpeedWarning))
             {
+                // **診斷用 Debug.Log，不是 BuildLogger.Log。** 後者掛著
+                // [Conditional("NOSTALGIA_VERBOSE_LOGGING")]，沒開那個 define 的時候
+                // 整個呼叫在編譯期就被拿掉了 —— 看起來像程式沒跑到。
                 Debug.Log($"[BpmDisplay] warning={speedWarning} direction={speedDirection} " +
-                          $"songMs={(conductor != null ? conductor.effectiveSongPosition : -1f):F0}");
+                          $"songMs={(conductor != null ? conductor.effectiveSongPosition : -1f):F0} " +
+                          $"pendingBpm={pendingBpm} at={pendingTimeMs} warnFrom={warnFromMs:F0} " +
+                          $"bars={bars} cdLayer={(bpmCountdown.Text != null)} tsAlpha={tsAlpha:F2}");
             }
-            string newText = "Time Signature：" + tsText + "\n" + secondLine;
+            // **字串只在真的要換的時候才組。** 這一段本來在這裡先組一份
+            // 「Time Signature：…\nBPM：…」，然後下一行就被 FormatBpmText 蓋
+            // 掉 —— 連同上面那個每個 tick 都重組的 secondLine，一路丟給 GC。
+            string newText;
                 try
                 {
                     // 顏色寫在數字自己的 <color> 標籤裡，所以這裡不開
                     // overrideColorTags（那會把整塊一起上色）。
                     bpmText.overrideColorTags = false;
                     bpmText.color = new Color(0.96f, 0.91f, 0.79f, 1f);
-                    newText = FormatBpmText(tsText, displayBpm, valueAlpha);
+                    newText = FormatBpmText(tsText, displayBpm, valueAlpha, tsAlpha);
                     // 速度方向還在驅動「要不要重畫」，但數字已經不隨快慢變色了，
                     // 所以變速時算出來的字串會一模一樣 —— 那就不要再丟給 TMP 一次，
                     // SetText + ForceMeshUpdate 是這一塊最貴的動作。
@@ -925,6 +1264,12 @@ public class BpmDisplay : MonoBehaviour
                 try { BuildLogger.LogWarning($"[BpmDisplay] Failed to set bpmText: {ex.Message}"); } catch { }
             }
         }
+        // 在 if 外面：TMP 自己重建網格時會把漸層清掉，而那和「讀數變了」沒有關係。
+        GildDigits(bpmText, int.MaxValue, ReadoutFoot, ReadoutHead);
+        // 拍號那一行（第 0 行）現在也是讀數，所以一樣要染。**斜線要一起染**，
+        // 不然「4/4」中間會留一條本色的槓，讀起來像兩個數字而不是一個拍號。
+        MetalDigits.Gild(bpmText, 0, ReadoutFoot, ReadoutHead,
+            MetalDigits.Scope.WithSeparators);
         return;
     }
 
@@ -939,14 +1284,34 @@ public class BpmDisplay : MonoBehaviour
     /// 整首放慢放快的速度事件不改拍速、只改倍率，所以那種情況 pendingBpm 是 0、
     /// 由 <paramref name="pendingFactor"/> 帶新的倍率出去，呼叫端拿現在的拍速去乘。
     /// </remarks>
+    /// <summary>
+    /// 現在在不在某一次變速的預告窗裡，以及那一次變速之後是多少。
+    /// </summary>
+    /// <remarks>
+    /// 全部從 <see cref="changeQueue"/> 讀 —— 「下一次是哪一筆」就是游標指的那
+    /// 一筆，不是每一幀重掃兩份清單再比大小。越過的那幾筆由這裡排乾，最後一筆
+    /// 記在 <see cref="justCrossedAtMs"/> 讓 <c>Update</c> 決定要不要演交接動畫
+    /// —— 原本那是用「預告值在這一幀消失了」反推的。
+    ///
+    /// <paramref name="pendingBpm"/> 只在**還沒越過**的那一段給值；越過之後是
+    /// 0，因為那時候 <c>displayBpm</c> 自己已經是新的值了，再印一次「舊 ▶ 新」
+    /// 等於把已經發生的事說成還要發生。
+    ///
+    /// 整首放慢放快的速度事件不改拍速、只改倍率，所以那種 cue 的
+    /// <c>afterBpm</c> 是 0，由 <paramref name="pendingFactor"/> 帶新的倍率出去，
+    /// 呼叫端拿現在的拍速去乘。
+    /// </remarks>
     private void ResolveSpeedVisual(float songPositionMs, out int direction, out bool warning,
-        out float pendingBpm, out float pendingFactor, out int pendingTimeMs)
+        out float pendingBpm, out float pendingFactor, out int pendingTimeMs,
+        out float warnFromMs)
     {
         direction = 0;
         warning = false;
         pendingBpm = 0f;
-        pendingFactor = 1f;
         pendingTimeMs = 0;
+        warnFromMs = 0f;
+        justCrossedAtMs = int.MinValue;
+
         int currentChangeCount = chart != null && chart.time_signature_changes != null
             ? chart.time_signature_changes.Count
             : 0;
@@ -955,116 +1320,142 @@ public class BpmDisplay : MonoBehaviour
             : 0;
         if (currentChangeCount != detectedTimeSignatureChangeCount ||
             currentBeatCount != detectedBeatTimingCount)
-            BuildDetectedTempoChanges();
-
-        SongSelectionManager.SongOption selected = SongSelectionManager.Instance?.GetSelectedSong();
-        float previousFactor = selected != null && selected.audioSpeedFactor > 0f
-            ? selected.audioSpeedFactor
-            : 1f;
-        int nextTime = int.MaxValue;
-        int nextSettleTime = int.MaxValue;
-        int nextDirection = 0;
-        float nextBpm = 0f;
-        float nextFactor = previousFactor;
-        int latestPastTime = int.MinValue;
-        int latestPastDirection = 0;
-
-        if (gm != null && gm.CurrentAudioSpeedEvents != null)
         {
-            float factorBeforeEvent = previousFactor;
-            for (int i = 0; i < gm.CurrentAudioSpeedEvents.Count; i++)
-            {
-                SongSelectionManager.AudioSpeedEvent speedEvent = gm.CurrentAudioSpeedEvents[i];
-                if (speedEvent == null) continue;
-                float factor = speedEvent.factor > 0f ? speedEvent.factor : 1f;
-                int eventDirection = CompareFactor(factor, factorBeforeEvent);
-                if (speedEvent.audiochangeTimeMs <= songPositionMs)
-                {
-                    previousFactor = factor;
-                    if (eventDirection != 0 &&
-                        speedEvent.audiochangeTimeMs >= latestPastTime)
-                    {
-                        latestPastTime = speedEvent.audiochangeTimeMs;
-                        latestPastDirection = eventDirection;
-                    }
-                }
-                else if (eventDirection != 0 &&
-                         speedEvent.audiochangeTimeMs < nextTime)
-                {
-                    nextTime = speedEvent.audiochangeTimeMs;
-                    nextDirection = eventDirection;
-                    nextBpm = 0f;          // 拍速不變，變的是倍率
-                    nextFactor = factor;
-                }
-                factorBeforeEvent = factor;
-            }
+            BuildDetectedTempoChanges();
+            queuedTempoCount = -1;
+        }
+        EnsureCueQueue(songPositionMs);
+        pendingFactor = changeQueue.FactorNow(BaseAudioFactor());
+
+        changeQueue.Sync(songPositionMs);
+        BpmChangeQueue.Cue crossed;
+        while (changeQueue.TryCross(songPositionMs, out crossed))
+        {
+            // 一次一筆。倒帶之後往前追的那幾筆也會走到這裡，呼叫端照「離現在
+            // 多遠」去擋 —— 順序本身才是這一段的責任，要不要演是別人的事。
+            justCrossedAtMs = crossed.atMs;
+            crossedDirection = crossed.direction;
+            crossedKeepUntilMs = crossed.atMs +
+                GetMeasureDurationMs(crossed.atMs, crossed.factor, true);
+            pendingFactor = crossed.factor > 0f ? crossed.factor : pendingFactor;
         }
 
+        BpmChangeQueue.Cue next;
+        if (changeQueue.TryPeek(out next) &&
+            songPositionMs >= next.warnFromMs && songPositionMs < next.atMs)
+        {
+            direction = next.direction;
+            warning = true;
+            pendingBpm = next.afterBpm;
+            pendingFactor = next.factor > 0f ? next.factor : pendingFactor;
+            pendingTimeMs = next.atMs;
+            warnFromMs = next.warnFromMs;
+            return;
+        }
+
+        // 越過之後顏色不要在那一幀就白回去：留滿一個小節。下一次變速的預告一
+        // 掛上來就換它說話（上面那個 return 先走）。
+        if (crossedDirection != 0 && songPositionMs < crossedKeepUntilMs)
+        {
+            direction = crossedDirection;
+            warning = true;
+        }
+    }
+
+    /// <summary>這首歌的基礎播放倍率（還沒遇到任何速度事件之前）。</summary>
+    private static float BaseAudioFactor()
+    {
+        SongSelectionManager.SongOption selected =
+            SongSelectionManager.Instance != null
+                ? SongSelectionManager.Instance.GetSelectedSong() : null;
+        return selected != null && selected.audioSpeedFactor > 0f
+            ? selected.audioSpeedFactor : 1f;
+    }
+
+    /// <summary>排程和現在的資料對不上就重建。</summary>
+    private void EnsureCueQueue(float songNowMs)
+    {
+        int speedCount = gm != null && gm.CurrentAudioSpeedEvents != null
+            ? gm.CurrentAudioSpeedEvents.Count : 0;
+        if (queuedTempoCount == detectedTempoChanges.Count &&
+            queuedSpeedCount == speedCount) return;
+        queuedTempoCount = detectedTempoChanges.Count;
+        queuedSpeedCount = speedCount;
+        RebuildCueQueue(songNowMs);
+    }
+
+    /// <summary>
+    /// 把拍速變化和速度事件併成**一條**時間軸，算好每一筆的倍率和預告窗。
+    /// </summary>
+    /// <remarks>
+    /// 倍率要走一遍才算得出來：速度事件帶的是「之後」的倍率，而每一筆的預告窗
+    /// 要拿它**之前**那個倍率去推四小節有多長。所以先排序，再從頭走一次。
+    /// </remarks>
+    private void RebuildCueQueue(float songNowMs)
+    {
+        cueScratch.Clear();
+        speedScratch.Clear();
+        if (gm != null && gm.CurrentAudioSpeedEvents != null)
+        {
+            for (int i = 0; i < gm.CurrentAudioSpeedEvents.Count; i++)
+            {
+                SongSelectionManager.AudioSpeedEvent speedEvent =
+                    gm.CurrentAudioSpeedEvents[i];
+                if (speedEvent != null) speedScratch.Add(speedEvent);
+            }
+            speedScratch.Sort((a, b) =>
+                a.audiochangeTimeMs.CompareTo(b.audiochangeTimeMs));
+        }
+        for (int i = 0; i < speedScratch.Count; i++)
+        {
+            SongSelectionManager.AudioSpeedEvent speedEvent = speedScratch[i];
+            cueScratch.Add(new BpmChangeQueue.Cue
+            {
+                atMs = speedEvent.audiochangeTimeMs,
+                startMs = speedEvent.audiochangeTimeMs,
+                afterBpm = 0f,                  // 拍速不變，變的是倍率
+                factor = speedEvent.factor > 0f ? speedEvent.factor : 1f,
+                direction = 1,                  // 走一遍才算得出來
+            });
+        }
         for (int i = 0; i < detectedTempoChanges.Count; i++)
         {
             DetectedTempoChange tempo = detectedTempoChanges[i];
-            // 一串漸快要整串走完才算「過去」，否則爬坡中途就會被當成已經變完。
-            if (tempo.settleTimeMs <= songPositionMs)
+            if (tempo == null) continue;
+            int tempoDirection = CompareFactor(tempo.afterBpm, tempo.beforeBpm);
+            if (tempoDirection == 0) continue;
+            cueScratch.Add(new BpmChangeQueue.Cue
             {
-                int tempoDirection = CompareFactor(tempo.afterBpm, tempo.beforeBpm);
-                if (tempoDirection != 0 && tempo.settleTimeMs >= latestPastTime)
-                {
-                    latestPastTime = tempo.settleTimeMs;
-                    latestPastDirection = tempoDirection;
-                }
-                continue;
-            }
-            if (tempo.timeMs < nextTime)
-            {
-                nextTime = tempo.timeMs;
-                nextSettleTime = tempo.settleTimeMs;
-                nextDirection = CompareFactor(tempo.afterBpm, tempo.beforeBpm);
-                nextBpm = tempo.afterBpm;
-                nextFactor = previousFactor;
-            }
-            break;
+                atMs = tempo.settleTimeMs,
+                startMs = tempo.timeMs,
+                afterBpm = tempo.afterBpm,
+                factor = 0f,                    // 走一遍的時候補上
+                direction = tempoDirection,
+            });
         }
+        cueScratch.Sort((a, b) => a.atMs != b.atMs
+            ? a.atMs.CompareTo(b.atMs) : a.startMs.CompareTo(b.startMs));
 
-        // An upcoming change owns the colour throughout its four-measure
-        // warning window. Consecutive events therefore join without a white
-        // frame between them.
-        if (nextTime != int.MaxValue)
+        float running = BaseAudioFactor();
+        for (int i = 0; i < cueScratch.Count; i++)
         {
-            // 速度事件沒有「整段」的概念，它的穩定時刻就是它自己。
-            int settleTime = nextSettleTime != int.MaxValue ? nextSettleTime : nextTime;
-            float warningStart = GetMeasureWarningStart(nextTime, previousFactor);
-            // 預告窗不能回溯到上一次變速之前：四小節在慢曲上是好幾秒，而兩次
-            // 變速之間可能只隔一兩小節 —— 不夾的話，上一次還在交接，下一次的
-            // 預告牌就已經蓋上來了。
-            if (latestPastTime != int.MinValue)
-                warningStart = Mathf.Max(warningStart, latestPastTime);
-            if (songPositionMs >= warningStart && songPositionMs < settleTime)
+            BpmChangeQueue.Cue cue = cueScratch[i];
+            float factorBefore = running;
+            if (cue.afterBpm <= 0f)
             {
-                direction = nextDirection;
-                warning = direction != 0;
-                pendingBpm = nextBpm;
-                pendingFactor = nextFactor > 0f ? nextFactor : previousFactor;
-                pendingTimeMs = settleTime;
-                return;
+                cue.direction = CompareFactor(cue.factor, factorBefore);
+                running = cue.factor;
             }
-        }
-
-        // Do not turn white on the exact frame a change is crossed. Keep its
-        // colour until one complete stable measure has elapsed with no newer
-        // tempo event.
-        if (latestPastTime != int.MinValue && latestPastDirection != 0)
-        {
-            float stableDurationMs =
-                GetMeasureDurationMs(latestPastTime, previousFactor, true);
-            if (songPositionMs < latestPastTime + stableDurationMs)
+            else
             {
-                // 已經越過了：方向還留著（它還在決定要不要重畫），但不給預告值
-                // —— 使用者要的是「變完只留新值」。
-                direction = latestPastDirection;
-                warning = true;
-                pendingFactor = previousFactor;
+                cue.factor = factorBefore;
             }
+            cue.warnFromMs = GetMeasureWarningStart(cue.startMs, factorBefore);
+            cueScratch[i] = cue;
         }
+        changeQueue.Rebuild(cueScratch, songNowMs);
+        crossedDirection = 0;
+        crossedKeepUntilMs = 0f;
     }
 
     private void BuildDetectedTempoChanges()

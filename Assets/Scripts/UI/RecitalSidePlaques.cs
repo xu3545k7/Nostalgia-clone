@@ -868,6 +868,7 @@ internal sealed class RecitalSidePlaques : MonoBehaviour
     /// </remarks>
     private void LateUpdate()
     {
+        using var _hp = HitchProbe.Measure("selPlaques");
         // 曲庫是在這一塊蓋好之後才載入的，補一次。長度沒變就只是一次 Count 比較。
         RefreshPlayedCount(false);
 

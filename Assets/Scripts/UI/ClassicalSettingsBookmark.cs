@@ -1,4 +1,4 @@
-using TMPro;
+﻿using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
@@ -43,11 +43,16 @@ public sealed class ClassicalSettingsBookmark : MonoBehaviour,
 
     private void Update()
     {
+        using var _hp = HitchProbe.Measure("selBookmark");
         glow = Mathf.MoveTowards(glow, targetGlow, Time.unscaledDeltaTime / 0.18f);
         ApplyVisuals();
     }
 
-    private void LateUpdate() => FitToCanvasCorner();
+    private void LateUpdate()
+    {
+        using var _hp = HitchProbe.Measure("bookmarkLate");
+        FitToCanvasCorner();
+    }
 
     private void FitToCanvasCorner()
     {

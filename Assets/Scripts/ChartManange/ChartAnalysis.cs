@@ -22,6 +22,12 @@ public sealed class ChartAnalysis
     public const int BucketCount = 48;
 
     public int noteCount;
+    /// <summary>按了幾次：滑奏鏈收成一次之後的筆數。</summary>
+    /// <remarks>
+    /// noteCount 是「譜上有幾顆」（連段數和計分用的），這一個是「玩家做了幾個
+    /// 動作」。密度、速度、耐力、技法比例全部走這一邊，見 CollapseSlideChains。
+    /// </remarks>
+    public int pressedNoteCount;
     public int holdCount;
     public int slideCount;
     public int trillCount;
@@ -219,7 +225,14 @@ public sealed class ChartAnalysis
     /// across this library the "fraction of notes in a chord" sits at 0.77 for a
     /// median chart, so it separates nothing, while this ranges 1.0 to 2.7.
     /// </summary>
-    public float NotesPerOnset => onsetCount > 0 ? (float)noteCount / onsetCount : 0f;
+    /// <summary>每一個節奏點平均幾顆音 ＝ 和弦有多厚。</summary>
+    /// <remarks>
+    /// 分子是 <see cref="pressedNoteCount"/> 不是 <see cref="noteCount"/>：onsetCount
+    /// 已經把滑奏鏈收成一次了，配上整份的音符數會讓一條 46 顆的刮奏讀成「一個
+    /// 節奏點 46 顆音」—— 全庫最厚的和弦。兩個數字要來自同一把尺。
+    /// </remarks>
+    public float NotesPerOnset
+        => onsetCount > 0 ? (float)Mathf.Max(pressedNoteCount, 1) / onsetCount : 0f;
     public float RightHandRatio => noteCount > 0 ? (float)rightHandCount / noteCount : 0f;
     public float HoldRatio => noteCount > 0 ? (float)holdCount / noteCount : 0f;
     public float TechnicalRatio => noteCount > 0 ? (float)(trillCount + slideCount) / noteCount : 0f;
@@ -252,7 +265,17 @@ public static class ChartAnalysisCache
     private const double MillisecondsPerFrame = 2.0;
     private const int NotesBetweenTimeChecks = 256;
     /// <summary>Bump when the cache file's shape changes, so stale files are ignored.</summary>
-    private const int CacheVersion = 14;
+    // 15：滑奏鏈改成算一次動作，不再照顆算（見 CollapseSlideChains）。
+    private const int CacheVersion = 15;
+
+    /// <summary>
+    /// 沒有 param1／param2 鏈結資訊時，連續滑奏相隔多久以內算同一條。
+    /// </summary>
+    /// <remarks>
+    /// 真的刮奏相鄰兩顆差 15～30 毫秒，150 給足了餘裕，又遠小於兩條分開的滑奏
+    /// 之間。和 build_chart_analysis.py 的 SLIDE_CHAIN_GAP_MS 同一個值。
+    /// </remarks>
+    private const int SlideChainGapMs = 150;
     private const string CacheSuffix = ".analysis.json";
 
     private static readonly Dictionary<string, ChartAnalysis> completed =
@@ -392,6 +415,9 @@ public static class ChartAnalysisCache
         var hands = new List<byte>(2048);
         var pitches = new List<int>(2048);
         var ends = new List<int>(2048);
+        var indices = new List<int>(2048);
+        var slideParents = new List<int>(2048);
+        var isSlide = new List<bool>(2048);
         var analysis = new ChartAnalysis();
         int finishMs = 0;
         bool parsed = true;
@@ -436,7 +462,8 @@ public static class ChartAnalysisCache
                 while (reader.Read() && reader.TokenType != JsonToken.EndArray)
                 {
                     if (reader.TokenType != JsonToken.StartObject) continue;
-                    ReadOneNote(reader, analysis, times, hands, pitches, ends);
+                    ReadOneNote(reader, analysis, times, hands, pitches, ends,
+                        indices, slideParents, isSlide);
 
                     if (++sinceCheck < NotesBetweenTimeChecks) continue;
                     sinceCheck = 0;
@@ -453,6 +480,12 @@ public static class ChartAnalysisCache
             onComplete?.Invoke(null);
             yield break;
         }
+
+        // **曲長要在收鏈之前定案。** 鏈尾被收掉之後 times 的最後一顆會往前跳，
+        // 一首以刮奏收尾的曲子會短掉幾百毫秒 —— 而密度是除以曲長的。
+        for (int i = 0; i < times.Count; i++)
+            if (times[i] > finishMs) finishMs = times[i];
+        CollapseSlideChains(times, hands, pitches, ends, indices, slideParents, isSlide);
 
         Summarise(analysis, times, hands, ends, finishMs);
         AnalyseTechnique(analysis, times, hands, pitches);
@@ -497,6 +530,10 @@ public static class ChartAnalysisCache
             var analysis = new ChartAnalysis
             {
                 noteCount = (int?)json["note_count"] ?? 0,
+                // 舊快取沒有這個欄位；版本號已經擋掉舊快取，退回 note_count 只是
+                // 為了讓「少一個欄位」不會變成和弦厚度直接歸零。
+                pressedNoteCount = (int?)json["pressed_note_count"]
+                    ?? (int?)json["note_count"] ?? 0,
                 holdCount = (int?)json["hold_count"] ?? 0,
                 slideCount = (int?)json["slide_count"] ?? 0,
                 trillCount = (int?)json["trill_count"] ?? 0,
@@ -650,6 +687,7 @@ public static class ChartAnalysisCache
                 ["version"] = CacheVersion,
                 ["source_bytes"] = sourceBytes,
                 ["note_count"] = analysis.noteCount,
+                ["pressed_note_count"] = analysis.pressedNoteCount,
                 ["hold_count"] = analysis.holdCount,
                 ["slide_count"] = analysis.slideCount,
                 ["trill_count"] = analysis.trillCount,
@@ -704,7 +742,8 @@ public static class ChartAnalysisCache
     /// including its sub_notes, which is most of the file's bulk.
     /// </summary>
     private static void ReadOneNote(JsonTextReader reader, ChartAnalysis analysis,
-        List<int> times, List<byte> hands, List<int> pitches, List<int> ends)
+        List<int> times, List<byte> hands, List<int> pitches, List<int> ends,
+        List<int> indices, List<int> slideParents, List<bool> isSlide)
     {
         int startTime = 0;
         int endTime = 0;
@@ -712,6 +751,8 @@ public static class ChartAnalysisCache
         int scalePiano = 0;
         int hand = 0;
         int noteType = 0;
+        int index = -1;
+        int param1 = -1;
         bool hidden = false;
 
         while (reader.Read() && reader.TokenType != JsonToken.EndObject)
@@ -725,6 +766,9 @@ public static class ChartAnalysisCache
                 case "scale_piano": scalePiano = reader.ReadAsInt32() ?? 0; break;
                 case "hand": hand = reader.ReadAsInt32() ?? 0; break;
                 case "note_type": noteType = reader.ReadAsInt32() ?? 0; break;
+                // 滑奏鏈：param1 是前一顆的 index，-1 ＝ 鏈頭。
+                case "index": index = reader.ReadAsInt32() ?? -1; break;
+                case "param1": param1 = reader.ReadAsInt32() ?? -1; break;
                 case "hidden": hidden = reader.ReadAsBoolean() ?? false; break;
                 default: reader.Skip(); break;
             }
@@ -762,6 +806,10 @@ public static class ChartAnalysisCache
         hands.Add((byte)(hand == 0 ? 0 : 1));
         pitches.Add(pitch);
         ends.Add(Mathf.Max(endTime, startTime));
+        indices.Add(index);
+        // 非滑奏一律記 -1：鏈結只在滑奏之間有意義。
+        slideParents.Add((noteType & 0x04) != 0 ? param1 : -1);
+        isSlide.Add((noteType & 0x04) != 0);
     }
 
     /// <summary>One moment of one hand: the lowest and highest note it plays there.</summary>
@@ -850,6 +898,9 @@ public static class ChartAnalysisCache
         var times = new List<int>();
         var hands = new List<byte>();
         var pitches = new List<int>();
+        var indices = new List<int>();
+        var slideParents = new List<int>();
+        var isSlide = new List<bool>();
 
         for (int i = 0; i < notes.Count; i++)
         {
@@ -867,14 +918,95 @@ public static class ChartAnalysisCache
             times.Add(Mathf.RoundToInt(note.startTime));
             hands.Add((byte)(note.hand == 0 ? 0 : 1));
             pitches.Add(pitch);
+            indices.Add(note.index);
+            slideParents.Add((note.note_type & 0x04) != 0 ? note.param1 : -1);
+            isSlide.Add((note.note_type & 0x04) != 0);
             analysis.noteCount++;
             if (pitch > 0) analysis.pitchedNoteCount++;
             if (note.hand == 0) analysis.rightHandCount++; else analysis.leftHandCount++;
         }
 
         if (analysis.noteCount == 0) return null;
+        CollapseSlideChains(times, hands, pitches, new List<int>(), indices,
+            slideParents, isSlide);
+        analysis.pressedNoteCount = times.Count;
         AnalyseTechnique(analysis, times, hands, pitches);
         return analysis;
+    }
+
+    /// <summary>
+    /// 把每一條滑奏鏈收成一次動作，就地改四條平行清單。
+    /// </summary>
+    /// <remarks>
+    /// 滑奏（note_type 的 0x04）在檔案裡是一串音符，靠 param1／param2 串成鏈
+    /// （前一顆／後一顆的 index，-1 ＝ 鏈頭／鏈尾）。遊戲裡玩家做的是**一次持續
+    /// 接觸** —— <c>JudgmentManager</c> 的滑奏分支只問「手指在不在範圍內」，整條鏈
+    /// 靠同一次滑過去滿足。照顆算的話一條 46 顆、400 毫秒的下行刮奏會變成「最忙
+    /// 一秒 38 個節奏點」，而那個數字單手不可能做到。
+    ///
+    /// **只收難度那一邊。** <c>noteCount</c>／連段數／計分照顆算（每一顆滑奏各自
+    /// <c>ResolveGesture</c> 一次），所以它們在 <c>ReadOneNote</c> 裡就已經加完，
+    /// 不經過這裡。
+    ///
+    /// 這一份要和 <c>qt_editor/build_chart_analysis.py</c> 的 <c>collapse_slide_chains</c>
+    /// 完全一致 —— 那一支是正式的產生器，這裡只是沒有快取時的退路，兩邊算出不同的
+    /// 數字的話，同一份譜會因為「有沒有快取」而顯示不同的難度。
+    /// </remarks>
+    private static void CollapseSlideChains(List<int> times, List<byte> hands,
+        List<int> pitches, List<int> ends, List<int> indices, List<int> slideParents,
+        List<bool> isSlide)
+    {
+        int count = times.Count;
+        if (count == 0) return;
+
+        var slideIndices = new HashSet<int>();
+        for (int i = 0; i < count; i++)
+            if (isSlide[i] && indices[i] >= 0) slideIndices.Add(indices[i]);
+
+        var drop = new bool[count];
+        bool linked = false;
+        for (int i = 0; i < count; i++)
+        {
+            if (!isSlide[i]) continue;
+            int parent = slideParents[i];
+            if (parent < 0 || !slideIndices.Contains(parent)) continue;
+            drop[i] = true;
+            linked = true;
+        }
+
+        if (!linked)
+        {
+            // 整份譜都沒有鏈結資訊（手寫的、或從別的格式轉進來的）：退回
+            // 「同一手、相隔 SlideChainGapMs 以內的連續滑奏算同一條」。
+            int lastRight = int.MinValue, lastLeft = int.MinValue;
+            bool haveRight = false, haveLeft = false;
+            for (int i = 0; i < count; i++)
+            {
+                if (!isSlide[i]) continue;
+                bool right = hands[i] == 0;
+                bool have = right ? haveRight : haveLeft;
+                int last = right ? lastRight : lastLeft;
+                if (have && times[i] - last <= SlideChainGapMs) drop[i] = true;
+                if (right) { lastRight = times[i]; haveRight = true; }
+                else { lastLeft = times[i]; haveLeft = true; }
+            }
+        }
+
+        int write = 0;
+        for (int read = 0; read < count; read++)
+        {
+            if (drop[read]) continue;
+            times[write] = times[read];
+            hands[write] = hands[read];
+            pitches[write] = pitches[read];
+            if (ends.Count == count) ends[write] = ends[read];
+            write++;
+        }
+        if (write == count) return;
+        times.RemoveRange(write, count - write);
+        hands.RemoveRange(write, count - write);
+        pitches.RemoveRange(write, count - write);
+        if (ends.Count == count) ends.RemoveRange(write, count - write);
     }
 
     private static void AnalyseTechnique(ChartAnalysis analysis,
@@ -882,6 +1014,11 @@ public static class ChartAnalysisCache
     {
         // Below half coverage the pitch line is too patchy to draw conclusions from.
         if (analysis.noteCount == 0 || analysis.pitchedNoteCount < analysis.noteCount / 2) return;
+
+        // 技法比例的分母是「按了幾次」，不是「譜上有幾顆」：times 進來時滑奏鏈
+        // 已經收過（見 CollapseSlideChains），而一條刮奏會同時觸發音階跑動、
+        // 琶音和跨度三個偵測器 —— 照顆算會把靈巧和跨度兩軸整個灌爆。
+        int pressedCount = Mathf.Max(1, times.Count);
 
         var right = new List<Onset>(times.Count / 2 + 1);
         var left = new List<Onset>(times.Count / 2 + 1);
@@ -922,11 +1059,11 @@ public static class ChartAnalysisCache
         analysis.speedLoad = MeasureSpeedLoad(times, right, left);
         analysis.hasTechniqueData = true;
         analysis.leapRatio = quickMoves > 0 ? (float)leaps / quickMoves : 0f;
-        analysis.arpeggioRatio = (float)arpeggioNotes / analysis.noteCount;
-        analysis.fingerRunRatio = (float)runNotes / analysis.noteCount;
-        analysis.fastRunRatio = (float)fastRunNotes / analysis.noteCount;
-        analysis.thickRunRatio = (float)thickRunOnsets / analysis.noteCount;
-        analysis.trillRatio = (float)trillNotes / analysis.noteCount;
+        analysis.arpeggioRatio = (float)arpeggioNotes / pressedCount;
+        analysis.fingerRunRatio = (float)runNotes / pressedCount;
+        analysis.fastRunRatio = (float)fastRunNotes / pressedCount;
+        analysis.thickRunRatio = (float)thickRunOnsets / pressedCount;
+        analysis.trillRatio = (float)trillNotes / pressedCount;
         analysis.handCrossRatio = MeasureHandCrossing(right, left);
 
         int octaveGrabs = 0;
@@ -941,7 +1078,7 @@ public static class ChartAnalysisCache
             repeated += CountRepeatedNotes(seq);
         }
         analysis.octaveRatio = onsets > 0 ? (float)octaveGrabs / onsets : 0f;
-        analysis.repeatRatio = (float)repeated / analysis.noteCount;
+        analysis.repeatRatio = (float)repeated / pressedCount;
 
         int octaveRun = 0;
         int fastLeaps = 0;
@@ -951,7 +1088,7 @@ public static class ChartAnalysisCache
             octaveRun += CountOctaveRunOnsets(seq);
             fastLeaps += CountFastLeaps(seq);
         }
-        analysis.octaveRunRatio = (float)octaveRun / analysis.noteCount;
+        analysis.octaveRunRatio = (float)octaveRun / pressedCount;
         // 分母和 leapRatio 同一個。除以「快到那個程度的移動」會讓它變成條件機率，
         // 見 CountFastLeaps。
         analysis.fastLeapRatio = quickMoves > 0 ? (float)fastLeaps / quickMoves : 0f;
@@ -1413,7 +1550,10 @@ public static class ChartAnalysisCache
         analysis.peakOnsetRate = MeasurePeakOnsetRate(times);
         analysis.staminaLoad = MeasureStaminaLoad(times);
         analysis.peakChordRate = MeasurePeakChordRate(times, hands);
-        analysis.averageDensity = analysis.noteCount / Mathf.Max(0.001f, analysis.lengthSeconds);
+        // noteCount 是「譜上有幾顆」（連段數用的），times 是「按了幾次」。
+        // 密度問的是後者 —— 一條刮奏是一個動作，不是三十次擊鍵。
+        analysis.pressedNoteCount = times.Count;
+        analysis.averageDensity = times.Count / Mathf.Max(0.001f, analysis.lengthSeconds);
 
         // Busiest one-second window, as a sliding window over the sorted times.
         int windowStart = 0;
