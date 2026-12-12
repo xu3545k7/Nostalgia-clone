@@ -797,11 +797,12 @@ public class GameBackgroundManager : MonoBehaviour
     /// <remarks>
     /// 2026-12-11 使用者：「我放棄左上的緞帶了，改成直接在上面寫字就好」。
     ///
-    /// **為什麼沒有底板之後反而要重排。** 緞帶在的時候字是米白的、靠底板和紙分開，
-    /// 名字靠左、等級靠右撐滿 206 的寬度是為了把那條帶子填滿。帶子沒了就沒有東西
-    /// 要填，兩個字之間那段空白會變成一道沒有理由的縫（使用者：「不用站滿，擁擠
-    /// 一點」）。所以改成名字和等級**貼在一起**，等級的位置由名字量出來的墨跡右緣
-    /// 決定（<see cref="PackDifficultyLine"/>）。
+    /// **排法跟著「有沒有底」走，來回過兩次。** 緞帶在的時候字靠底板和紙分開，
+    /// 名字靠左、等級靠右撐滿 206 是為了把那條帶子填滿。緞帶拿掉、字直接寫在紙上
+    /// 之後就沒有東西要填，兩個字之間那段空白變成一道沒有理由的縫（使用者：「不用
+    /// 站滿，擁擠一點」），所以那一版是名字和等級貼在一起。現在底下又有黃銅護片的
+    /// 綢標了，面有自己的邊界，字就該貼著那兩道邊：名字的墨跡左緣對左界、等級的墨跡
+    /// 右緣對右界（<see cref="PackDifficultyLine"/>）。
     ///
     /// 名字是書寫體（Playball）、等級是碑刻體。**書寫體的數字不能用**：
     /// 1 是一撇、3 要下沉，「11」會讀成兩道斜線、「13」分不出來。離線比過三種
@@ -838,24 +839,24 @@ public class GameBackgroundManager : MonoBehaviour
         _difficultyNameShade = MakeBadgeLabel(_difficultyGroup, "NameShade", 34f,
             TextAlignmentOptions.BaselineLeft, 15f, 0f, true);
         SetPanelRect(_difficultyNameShade.rectTransform,
-            new Vector2(DifficultyTextLeft + GiltShadow.x, DifficultyLineTop + GiltShadow.y),
+            new Vector2(DifficultyTextMargin + GiltShadow.x, DifficultyLineTop + GiltShadow.y),
             new Vector2(150f, 52f));
         _difficultyLevelShade = MakeBadgeLabel(_difficultyGroup, "LevelShade", 34f,
             TextAlignmentOptions.BaselineLeft, 22f, 0f, false);
         SetPanelRect(_difficultyLevelShade.rectTransform,
-            new Vector2(DifficultyTextLeft + GiltShadow.x, DifficultyLineTop + GiltShadow.y),
+            new Vector2(DifficultyTextMargin + GiltShadow.x, DifficultyLineTop + GiltShadow.y),
             new Vector2(60f, 52f));
 
         _difficultyName = MakeBadgeLabel(_difficultyGroup, "Name", 34f,
             TextAlignmentOptions.BaselineLeft, 15f, 0f, true);
         SetPanelRect(_difficultyName.rectTransform,
-            new Vector2(DifficultyTextLeft, DifficultyLineTop), new Vector2(150f, 52f));
+            new Vector2(DifficultyTextMargin, DifficultyLineTop), new Vector2(150f, 52f));
 
         // 等級：這張卡上唯一一眼就要讀到的數字。
         _difficultyLevel = MakeBadgeLabel(_difficultyGroup, "Level", 34f,
             TextAlignmentOptions.BaselineLeft, 22f, 0f, false);
         SetPanelRect(_difficultyLevel.rectTransform,
-            new Vector2(DifficultyTextLeft, DifficultyLineTop), new Vector2(60f, 52f));
+            new Vector2(DifficultyTextMargin, DifficultyLineTop), new Vector2(60f, 52f));
     }
 
     /// <summary>難度那一行底下的黃銅護片：兩張烘好的貼圖疊起來。</summary>
@@ -1598,52 +1599,103 @@ public class GameBackgroundManager : MonoBehaviour
     }
 
     /// <summary>
-    /// 把等級貼到名字後面。
+    /// 把名字推到左界、等級推到右界。
     /// </summary>
     /// <remarks>
-    /// **量的是墨跡右緣，不是前進寬度。** 書寫體最後一筆的出鋒會伸到字框外面，
-    /// Playball 最多 0.29 em（f），Pinyon 是 0.32 em（d、l）。照 preferredWidth
-    /// 擺，那一撇會從數字上穿過去；照最壞情況留一道固定的縫，結尾是 t 的 Expert
-    /// 又會鬆掉一截 —— 那就是上一版「站滿」的縫換個地方再長一次。TMP 的
-    /// characterInfo 裡有每個字的四個網格頂點，取最大的 x 就是墨跡的右緣。
+    /// **對齊的是墨跡，不是字框。** 兩段字的框都比字寬（名字 150、等級 60），
+    /// 而且框內的墨跡不是從 0 開始：書寫體最後一筆的出鋒會伸到框外面（Playball
+    /// 最多 0.29 em 的 f），碑刻體的數字左邊有一截左側邊距。照框的邊界擺，兩邊
+    /// 都會被看不見的空白推歪 —— 等級看起來離右緣還有一段，名字卻快要碰到左邊
+    /// 那道凹緣。所以兩段各自量墨跡的左右緣，再把墨跡本身對到
+    /// 牌子兩端留出 <see cref="DifficultyTextMargin"/> 之後的那兩道邊。
+    ///
+    /// **兩端對齊，不是置中。** 綢標是一塊有邊界的面，字貼著它自己的兩道邊才像
+    /// 嵌在裡面；置中會讓短的難度名（Hard）在中間縮成一小團，左右各留一大片空綢。
+    ///
+    /// 名字長到和數字要撞上的時候（<see cref="DifficultyLineGap"/> 是最小的縫），
+    /// 數字讓開往右移，寧可破右界也不要疊在名字上。
     ///
     /// <c>ForceMeshUpdate</c> 在物件沒啟用的時候**不做事**，量出來會是 0；那時候
-    /// 退回前進寬度加上最壞情況的出鋒，等卡真的顯示出來再量一次。
+    /// 退回前進寬度（書寫體再加上最壞情況的出鋒），等卡真的顯示出來再量一次。
     /// </remarks>
     private void PackDifficultyLine()
     {
         if (_difficultyName == null || _difficultyLevel == null) return;
 
-        float right = 0f;
-        if (!string.IsNullOrEmpty(_difficultyName.text))
+        bool hasName = MeasureInk(_difficultyName,
+            _difficultyName.fontSize * 0.30f, out float nameL, out float nameR);
+        bool hasLevel = MeasureInk(_difficultyLevel, 0f, out float levelL, out float levelR);
+
+        float nameWidth = hasName ? nameR - nameL : 0f;
+        float levelWidth = hasLevel ? levelR - levelL : 0f;
+        float gap = hasName && hasLevel ? DifficultyLineGap : 0f;
+
+        // 想留的邊距先給滿；這一行真的塞不下才讓步，讓到地板為止。
+        float margin = DifficultyTextMargin;
+        float widest = (PlateWidth - (nameWidth + gap + levelWidth)) * 0.5f;
+        if (widest < margin) margin = Mathf.Max(widest, DifficultyTextMarginFloor);
+
+        // 墨跡左緣減掉框內的墨跡起點，才是框該放的位置。
+        PlaceDifficultyLabel(_difficultyName, _difficultyNameShade, margin - nameL);
+
+        // 等級：墨跡**右**緣貼右界。只有等級沒有名字的時候一樣成立。
+        float levelX = PlateWidth - margin - (hasLevel ? levelR : 0f);
+        if (hasName && hasLevel)
         {
-            if (_difficultyName.isActiveAndEnabled)
+            float earliest = margin + nameWidth + gap - levelL;
+            if (levelX < earliest) levelX = earliest;
+        }
+        PlaceDifficultyLabel(_difficultyLevel, _difficultyLevelShade, levelX);
+    }
+
+    /// <summary>量一段字的墨跡左右緣（框內座標）。</summary>
+    /// <remarks>
+    /// 沒啟用的時候 <c>ForceMeshUpdate</c> 不做事，所有頂點都是 0；那時候退回
+    /// 前進寬度，左緣當 0，右緣再加 <paramref name="overshoot"/>（書寫體的出鋒）。
+    /// </remarks>
+    private static bool MeasureInk(TextMeshProUGUI label, float overshoot,
+        out float left, out float right)
+    {
+        left = 0f;
+        right = 0f;
+        if (label == null || string.IsNullOrEmpty(label.text)) return false;
+
+        if (label.isActiveAndEnabled)
+        {
+            label.ForceMeshUpdate();
+            var info = label.textInfo;
+            float lo = float.MaxValue;
+            float hi = float.MinValue;
+            for (int i = 0; i < info.characterCount; i++)
             {
-                _difficultyName.ForceMeshUpdate();
-                var info = _difficultyName.textInfo;
-                for (int i = 0; i < info.characterCount; i++)
-                {
-                    if (!info.characterInfo[i].isVisible) continue;
-                    right = Mathf.Max(right, info.characterInfo[i].vertex_BR.position.x);
-                }
+                if (!info.characterInfo[i].isVisible) continue;
+                lo = Mathf.Min(lo, info.characterInfo[i].vertex_BL.position.x);
+                hi = Mathf.Max(hi, info.characterInfo[i].vertex_BR.position.x);
             }
-            if (right <= 0.01f)
-                right = _difficultyName.preferredWidth + _difficultyName.fontSize * 0.30f;
+            if (hi > lo)
+            {
+                left = lo;
+                right = hi;
+                return true;
+            }
         }
 
-        // **量到的 right 是名字框自己的座標**（characterInfo 以該框的左緣為原點），
-        // 而等級框的 x 是組內座標，所以要把名字框的左界加回去。
-        float levelX = DifficultyTextLeft + right + DifficultyLineGap;
+        right = label.preferredWidth + overshoot;
+        return right > 0.01f;
+    }
 
-        Vector2 at = _difficultyLevel.rectTransform.anchoredPosition;
-        _difficultyLevel.rectTransform.anchoredPosition = new Vector2(levelX, at.y);
-
-        // 影子那一層的 x 是算出來的，不能照抄：它和本體差一個 GiltShadow.x。
-        if (_difficultyLevelShade != null)
+    /// <summary>把一段字和它的影子搬到組內的 x（影子差一個 <see cref="GiltShadow"/>）。</summary>
+    private static void PlaceDifficultyLabel(TextMeshProUGUI label, TextMeshProUGUI shade, float x)
+    {
+        if (label != null)
         {
-            Vector2 shade = _difficultyLevelShade.rectTransform.anchoredPosition;
-            _difficultyLevelShade.rectTransform.anchoredPosition =
-                new Vector2(levelX + GiltShadow.x, shade.y);
+            Vector2 at = label.rectTransform.anchoredPosition;
+            label.rectTransform.anchoredPosition = new Vector2(x, at.y);
+        }
+        if (shade != null)
+        {
+            Vector2 at = shade.rectTransform.anchoredPosition;
+            shade.rectTransform.anchoredPosition = new Vector2(x + GiltShadow.x, at.y);
         }
     }
 
@@ -1671,7 +1723,10 @@ public class GameBackgroundManager : MonoBehaviour
         }
     }
 
-    /// <summary>名字和等級之間留的縫。書寫體的出鋒已經扣掉了，這是純粹的字距。</summary>
+    /// <summary>
+    /// 名字和等級之間**最小**的縫。書寫體的出鋒已經扣掉了，這是純粹的字距。
+    /// 兩端對齊的時候實際的縫通常比這個大；只有名字長到快撞上數字才會用到它。
+    /// </summary>
     private const float DifficultyLineGap = 8f;
 
     /// <summary>
@@ -1684,13 +1739,25 @@ public class GameBackgroundManager : MonoBehaviour
     private const float DifficultyLineTop = 8f;
 
     /// <summary>
-    /// 難度那兩段字的左界（組內 x，也就是離牌子左緣多遠）。
-    /// 凹場左右各內縮 11（兩端要留出放鉚釘的耳），斜邊在中線又收掉 4.25，
-    /// 所以綢面是從 15.25 開始的；字從 20 起跑，留 4.75 的邊。
-    /// 最長的 Beginner 在 34pt 連等級是 147 寬，到 167 為止，綢面右緣在 174.75。
-    /// **不可以留 0**：0 是牌子的最左緣，字會直接壓在黃銅框上。
+    /// 難度那一行離牌子兩端留的邊（組內 x）：名字的墨跡左緣在 <c>margin</c>、
+    /// 等級的墨跡右緣在 <c>PlateWidth − margin</c>，左右對稱。
+    ///
+    /// 凹場左右各內縮 11（兩端要留出放鉚釘的耳），斜邊在中線又收掉 4.25，所以綢面是
+    /// 15.25..174.75。28 的時候字離綢邊 12.75；第一版是 20，只剩 4.75，貼得太緊。
+    ///
+    /// **這是「想留」的邊，不是硬界。** 28 剩下 134 的淨寬，Normal（墨跡 102＋
+    /// 兩位數 21＋縫 8 ＝ 131）和 Master（131.3）剛好塞得下，但名字再長就不行了。
+    /// 塞不下的時候 <see cref="PackDifficultyLine"/> 會把邊距讓到這一行塞得下為止，
+    /// 下限是 <see cref="DifficultyTextMarginFloor"/>。
     /// </summary>
-    private const float DifficultyTextLeft = 20f;
+    private const float DifficultyTextMargin = 28f;
+
+    /// <summary>
+    /// 邊距讓步的地板。**不可以是 0**：0 是牌子的最左緣，字會直接壓在黃銅框上；
+    /// 20 剛好在綢面 15.25 裡面還留 4.75。讓到地板還是塞不下（例如 Beginner 17，
+    /// 淨寬要 149.4），就換等級往右讓，寧可破邊也不要疊在名字上。
+    /// </summary>
+    private const float DifficultyTextMarginFloor = 20f;
 
     /// <summary>首字大寫、其餘小寫。非拉丁的難度名原樣送回去。</summary>
     private static string TitleCase(string value)
