@@ -78,8 +78,12 @@ public static class DisplaySync
                 source = "Display.main";
             }
 
+            // Screen.resolutions 只在問不到螢幕的時候才用。它列的是「顯示卡肯送出的
+            // 模式」，不是螢幕本身的像素：開了 NVIDIA DSR、或螢幕收得下 4K 訊號時，
+            // 清單裡會有 3840x2160。以前拿「最大的那一筆」，在 1080p 螢幕上就用 4K
+            // 算圖再縮回去 —— 每格四倍像素，而且 4K 模式最高只有 60Hz。
             Resolution[] modes = Screen.resolutions;
-            if (modes != null && modes.Length > 0)
+            if (width <= 0 && modes != null && modes.Length > 0)
             {
                 Resolution largest = modes[modes.Length - 1];
                 // 清單是遞增的，但不保證，所以還是掃一遍。

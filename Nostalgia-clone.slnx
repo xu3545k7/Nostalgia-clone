@@ -1,0 +1,9 @@
+﻿<Solution>
+  <Project Path="Nostalgia.Runtime.csproj" />
+  <Project Path="NostalgiaTests.Editor.csproj" />
+  <Project Path="Assembly-CSharp.csproj" />
+  <Project Path="MidiJack.Editor.csproj" />
+  <Project Path="Nostalgia.SongImageRepair.Editor.csproj" />
+  <Project Path="MidiJack.csproj" />
+  <Project Path="Nostalgia.Editor.csproj" />
+</Solution>
