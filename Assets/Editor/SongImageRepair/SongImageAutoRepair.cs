@@ -52,13 +52,23 @@ public static class SongImageAutoRepair
         string songsFullPath = ResolvePortableSongFolder();
         if (!Directory.Exists(songsFullPath))
         {
-            errorSummary =
-                "Portable song backup does not exist. Expected one of:\n" +
-                Path.GetFullPath(Path.Combine(Application.dataPath, "..", "Songs_backup")) + "\n" +
-                Path.GetFullPath(Path.Combine(Application.dataPath, "..", "..",
-                    "Songs_backup", "songs"));
-            Debug.LogError($"[SongImageAutoRepair] {errorSummary}");
-            return false;
+            // 沒有備份資料夾不是錯：沒有曲目就沒有圖要修。以前這裡回 false，打包
+            // 就整個被擋下來（BuildFailedException）。現在直接在專案旁邊補一個空的，
+            // 之後放進去的曲目照樣會被檢查。
+            string projectBackup = Path.GetFullPath(
+                Path.Combine(Application.dataPath, "..", "Songs_backup"));
+            try
+            {
+                Directory.CreateDirectory(projectBackup);
+                Debug.LogWarning("[SongImageAutoRepair] 找不到曲目備份資料夾，已自動建立空的：" +
+                    projectBackup);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[SongImageAutoRepair] 找不到曲目備份資料夾，也建立不了（" +
+                    ex.Message + "），略過圖片檢查。");
+            }
+            return true;
         }
 
         repairRunning = true;
