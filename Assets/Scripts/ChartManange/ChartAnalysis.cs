@@ -269,6 +269,32 @@ public static class ChartAnalysisCache
     private const int CacheVersion = 15;
 
     /// <summary>
+    /// 執行期這一支分析器自己的世代，和 <see cref="CacheVersion"/> 分開。
+    /// </summary>
+    /// <remarks>
+    /// 快取有兩個來源：<c>qt_editor/build_chart_analysis.py</c>（正式的產生器）和
+    /// 這裡（曲目加進來之後、腳本還沒跑過時的退路）。檔案格式沒變、只有執行期這一支
+    /// 算錯或少算的時候，不能動 <see cref="CacheVersion"/> —— 那會把腳本寫的那
+    /// 幾百份一起作廢，而它們帶著執行期算不出來的東西（bpm_curve）。
+    ///
+    /// 2：補上最忙／最輕那兩段（<see cref="PickSections"/>）。在這之前執行期寫的
+    /// 快取兩段都是 null，雷達只畫得出一個顏色。
+    /// </remarks>
+    private const int RuntimePass = 2;
+
+    /// <summary>一段「值得畫」的長度。和 build_chart_analysis.py 的 SECTION_SECONDS 同值。</summary>
+    private const float SectionSeconds = 12f;
+
+    /// <summary>
+    /// 一段至少要有幾顆才畫。太稀疏的話分母太小，一串跑動就能把比例撐到滿分；
+    /// 而且每一首都有前奏和尾奏，不擋掉的話「最輕的一段」永遠是靜音。
+    /// </summary>
+    private const int MinSectionNotes = 24;
+
+    /// <summary>一秒幾顆以上算「忙」。和 build_chart_analysis.py 的 BUSY_DENSITY 同值。</summary>
+    private const float SectionBusyDensity = 12f;
+
+    /// <summary>
     /// 沒有 param1／param2 鏈結資訊時，連續滑奏相隔多久以內算同一條。
     /// </summary>
     /// <remarks>
@@ -418,6 +444,7 @@ public static class ChartAnalysisCache
         var indices = new List<int>(2048);
         var slideParents = new List<int>(2048);
         var isSlide = new List<bool>(2048);
+        var holds = new List<bool>(2048);
         var analysis = new ChartAnalysis();
         int finishMs = 0;
         bool parsed = true;
@@ -463,7 +490,7 @@ public static class ChartAnalysisCache
                 {
                     if (reader.TokenType != JsonToken.StartObject) continue;
                     ReadOneNote(reader, analysis, times, hands, pitches, ends,
-                        indices, slideParents, isSlide);
+                        indices, slideParents, isSlide, holds);
 
                     if (++sinceCheck < NotesBetweenTimeChecks) continue;
                     sinceCheck = 0;
@@ -485,10 +512,12 @@ public static class ChartAnalysisCache
         // 一首以刮奏收尾的曲子會短掉幾百毫秒 —— 而密度是除以曲長的。
         for (int i = 0; i < times.Count; i++)
             if (times[i] > finishMs) finishMs = times[i];
-        CollapseSlideChains(times, hands, pitches, ends, indices, slideParents, isSlide);
+        CollapseSlideChains(times, hands, pitches, ends, indices, slideParents,
+            isSlide, holds);
 
         Summarise(analysis, times, hands, ends, finishMs);
         AnalyseTechnique(analysis, times, hands, pitches);
+        PickSections(analysis, times, hands, pitches, holds);
         completed[chartFileName] = analysis;
         // A song imported after the script last ran pays this once, never again.
         WritePrecomputed(chartFileName, analysis);
@@ -520,6 +549,17 @@ public static class ChartAnalysisCache
         {
             JObject json = JObject.Parse(File.ReadAllText(cachePath));
             if ((int?)json["version"] != CacheVersion) return null;
+
+            // 執行期自己的世代：只作廢執行期寫的那幾份，腳本寫的沒有這個欄位。
+            int? runtimePass = (int?)json["runtime_pass"];
+            if (runtimePass.HasValue && runtimePass.Value != RuntimePass) return null;
+            // RuntimePass 之前執行期寫的快取沒有欄位可認，靠兩件事一起認：段落是
+            // 空的，而且 bpm 曲線整條是 0（執行期算不出 bpm，腳本算得出）。稀疏到
+            // 本來就挑不出段落的譜，腳本寫的那一份仍然帶著真的 bpm 曲線，不會誤判。
+            // 重算一次之後就有 runtime_pass，不會再走到這裡。
+            if (!runtimePass.HasValue && IsNullToken(json["peak_section"]) &&
+                IsFlatCurve(json["bpm_curve"] as JArray))
+                return null;
 
             // An edited chart must not keep reporting the old numbers.
             string chartPath = ExternalSongLibrary.ToLocalPath(chartFileName);
@@ -663,6 +703,20 @@ public static class ChartAnalysisCache
         }
     }
 
+    private static bool IsNullToken(JToken token)
+    {
+        return token == null || token.Type == JTokenType.Null;
+    }
+
+    /// <summary>整條都是 0 的 bpm 曲線＝執行期寫的（它根本不讀速度事件）。</summary>
+    private static bool IsFlatCurve(JArray curve)
+    {
+        if (curve == null || curve.Count == 0) return true;
+        for (int i = 0; i < curve.Count; i++)
+            if (Mathf.Abs((float)curve[i]) > 0.0001f) return false;
+        return true;
+    }
+
     private static void ReadDensity(JArray source, float[] target)
     {
         if (source == null) return;
@@ -685,6 +739,7 @@ public static class ChartAnalysisCache
             var json = new JObject
             {
                 ["version"] = CacheVersion,
+                ["runtime_pass"] = RuntimePass,
                 ["source_bytes"] = sourceBytes,
                 ["note_count"] = analysis.noteCount,
                 ["pressed_note_count"] = analysis.pressedNoteCount,
@@ -743,7 +798,8 @@ public static class ChartAnalysisCache
     /// </summary>
     private static void ReadOneNote(JsonTextReader reader, ChartAnalysis analysis,
         List<int> times, List<byte> hands, List<int> pitches, List<int> ends,
-        List<int> indices, List<int> slideParents, List<bool> isSlide)
+        List<int> indices, List<int> slideParents, List<bool> isSlide,
+        List<bool> holds)
     {
         int startTime = 0;
         int endTime = 0;
@@ -810,6 +866,9 @@ public static class ChartAnalysisCache
         // 非滑奏一律記 -1：鏈結只在滑奏之間有意義。
         slideParents.Add((noteType & 0x04) != 0 ? param1 : -1);
         isSlide.Add((noteType & 0x04) != 0);
+        // 長押要逐顆記下來：分段的 HoldRatio 分母是那一段的音符數，不是整首的。
+        // **看 0x02，不要拿 endTime 比。** 被修過長度的長條會留下 endTime == startTime。
+        holds?.Add((noteType & 0x02) != 0);
     }
 
     /// <summary>One moment of one hand: the lowest and highest note it plays there.</summary>
@@ -954,7 +1013,7 @@ public static class ChartAnalysisCache
     /// </remarks>
     private static void CollapseSlideChains(List<int> times, List<byte> hands,
         List<int> pitches, List<int> ends, List<int> indices, List<int> slideParents,
-        List<bool> isSlide)
+        List<bool> isSlide, List<bool> holds = null)
     {
         int count = times.Count;
         if (count == 0) return;
@@ -1000,6 +1059,7 @@ public static class ChartAnalysisCache
             hands[write] = hands[read];
             pitches[write] = pitches[read];
             if (ends.Count == count) ends[write] = ends[read];
+            if (holds != null && holds.Count == count) holds[write] = holds[read];
             write++;
         }
         if (write == count) return;
@@ -1007,6 +1067,147 @@ public static class ChartAnalysisCache
         hands.RemoveRange(write, count - write);
         pitches.RemoveRange(write, count - write);
         if (ends.Count == count) ends.RemoveRange(write, count - write);
+        if (holds != null && holds.Count == count) holds.RemoveRange(write, count - write);
+    }
+
+    /// <summary>
+    /// 挑出最忙和最輕的十二秒，算成兩份只給雷達用的分析。
+    /// </summary>
+    /// <remarks>
+    /// 雷達上三個顏色：整首（墨色）、最忙十二秒（紅）、最輕十二秒（藍）。沒有這兩段
+    /// 的話圖上只剩一個顏色 —— 曲庫裡 7 份譜就是這樣，它們是在腳本上次跑過之後才加
+    /// 進來的，只走得到執行期這條退路，而這條退路以前根本不算段落。
+    ///
+    /// **幾乎空的窗要先丟掉。** 每一首都有前奏或尾奏，不丟的話「最輕的一段」永遠是
+    /// 靜音，畫出來是一個點，對寫法沒有任何說明。門檻 <see cref="MinSectionNotes"/>
+    /// 顆，而且至少要留下兩個窗才畫（只剩一個的話最忙和最輕是同一段）。稀疏的譜
+    /// （曲庫裡 1 顆/秒上下的那幾份）本來就不會有兩個合格的窗，那是刻意的。
+    ///
+    /// 這一份要和 <c>build_chart_analysis.py</c> 的 <c>pick_sections</c> 給出同樣的
+    /// 答案：同一首譜不該因為「快取是誰寫的」而畫出不同的雷達。
+    /// </remarks>
+    private static void PickSections(ChartAnalysis analysis, List<int> times,
+        List<byte> hands, List<int> pitches, List<bool> holds)
+    {
+        if (analysis == null || times.Count == 0 || analysis.lengthSeconds <= 0f) return;
+
+        int window = Mathf.RoundToInt(SectionSeconds * 1000f);
+        var buckets = new Dictionary<int, List<int>>();
+        var order = new List<int>();
+        for (int i = 0; i < times.Count; i++)
+        {
+            int key = Mathf.FloorToInt(times[i] / (float)window);
+            if (!buckets.TryGetValue(key, out List<int> group))
+            {
+                group = new List<int>();
+                buckets[key] = group;
+                order.Add(key);
+            }
+            group.Add(i);
+        }
+
+        order.Sort();
+        var usable = new List<List<int>>();
+        for (int i = 0; i < order.Count; i++)
+        {
+            List<int> group = buckets[order[i]];
+            if (group.Count >= MinSectionNotes) usable.Add(group);
+        }
+        if (usable.Count < 2) return;
+
+        // 平手取最後一個忙的、最前一個輕的 —— 和 Python 那邊 sort(key=len) 之後
+        // 取頭尾的結果一致（穩定排序）。
+        int busiest = 0;
+        int quietest = 0;
+        for (int i = 1; i < usable.Count; i++)
+        {
+            if (usable[i].Count >= usable[busiest].Count) busiest = i;
+            if (usable[i].Count < usable[quietest].Count) quietest = i;
+        }
+
+        analysis.peakSection = SectionOf(usable[busiest], times, hands, pitches, holds,
+            analysis.lengthSeconds);
+        analysis.quietSection = SectionOf(usable[quietest], times, hands, pitches, holds,
+            analysis.lengthSeconds);
+    }
+
+    /// <summary>一段的雷達指標。</summary>
+    /// <remarks>
+    /// 雷達畫的東西除了耐力以外都是**強度量**（速率、比例），一段和整首可以直接比。
+    /// 耐力是秒數的累計，十二秒的窗再怎麼硬也到不了整首的水位，所以它要投影：
+    /// 「整首都照這一段的樣子彈的話會累成怎樣」。這樣讀出來的分段雷達回答的是
+    /// 「整首都是這一段會變成什麼譜」，那才是值得疊在整首形狀上比的東西。
+    /// </remarks>
+    private static ChartAnalysis SectionOf(List<int> members, List<int> times,
+        List<byte> hands, List<int> pitches, List<bool> holds, float projectionSeconds)
+    {
+        int count = members.Count;
+        if (count == 0) return null;
+
+        var sectionTimes = new List<int>(count);
+        var sectionHands = new List<byte>(count);
+        var sectionPitches = new List<int>(count);
+        var section = new ChartAnalysis();
+        bool haveHolds = holds != null && holds.Count == times.Count;
+        for (int i = 0; i < count; i++)
+        {
+            int at = members[i];
+            sectionTimes.Add(times[at]);
+            sectionHands.Add(hands[at]);
+            sectionPitches.Add(pitches[at]);
+            if (pitches[at] > 0) section.pitchedNoteCount++;
+            if (haveHolds && holds[at]) section.holdCount++;
+            if (hands[at] == 0) section.rightHandCount++; else section.leftHandCount++;
+        }
+
+        // 這裡的 noteCount 已經是「按了幾次」：進來的清單收過滑奏鏈了。
+        //
+        // **只填快取讀得回來的欄位。** WriteSection／ReadSection 只來回十六個欄位，
+        // 填了別的（pressedNoteCount、lengthSeconds）會讓「這一次算出來的」和
+        // 「下次從快取讀回來的」是兩份不同的東西，雷達就會在重開之後變形。
+        section.noteCount = count;
+        float span = Mathf.Max(0.5f,
+            (sectionTimes[count - 1] - sectionTimes[0]) / 1000f);
+        section.peakHandRate = MeasurePeakHandRate(sectionTimes, sectionHands);
+        section.peakOnsetRate = MeasurePeakOnsetRate(sectionTimes);
+        section.peakChordRate = MeasurePeakChordRate(sectionTimes, sectionHands);
+        section.sustainedSeconds = SectionBusyFraction(sectionTimes, span) * projectionSeconds;
+        section.staminaLoad = ProjectStaminaLoad(count, span, projectionSeconds);
+        // 速度和那八個技法比例都在這裡面算，用的是和整首完全同一套判準。
+        AnalyseTechnique(section, sectionTimes, sectionHands, sectionPitches);
+        return section;
+    }
+
+    /// <summary>這一段有多少比例的秒數在忙線以上。</summary>
+    private static float SectionBusyFraction(List<int> times, float spanSeconds)
+    {
+        if (spanSeconds <= 0f || times.Count == 0) return 0f;
+
+        int origin = times[0];
+        var seconds = new Dictionary<int, int>();
+        for (int i = 0; i < times.Count; i++)
+        {
+            int at = (times[i] - origin) / 1000;
+            seconds.TryGetValue(at, out int had);
+            seconds[at] = had + 1;
+        }
+
+        int total = Mathf.Max(1, Mathf.FloorToInt(spanSeconds + 0.999f));
+        int busy = 0;
+        for (int i = 0; i < total; i++)
+            if (seconds.TryGetValue(i, out int had) && had >= SectionBusyDensity) busy++;
+        return (float)busy / total;
+    }
+
+    /// <summary>一小段的耐力，換算成「整首都這樣的話」。</summary>
+    private static float ProjectStaminaLoad(int noteCount, float spanSeconds,
+        float projectionSeconds)
+    {
+        if (noteCount <= 0 || spanSeconds <= 0f || projectionSeconds <= 0f) return 0f;
+        float excess = noteCount / spanSeconds - StaminaRest;
+        if (excess <= 0f) return 0f;
+        return Mathf.Pow(excess, StaminaAlpha) * projectionSeconds *
+               Mathf.Pow(projectionSeconds / StaminaReferenceSeconds, StaminaGamma - 1f);
     }
 
     private static void AnalyseTechnique(ChartAnalysis analysis,
