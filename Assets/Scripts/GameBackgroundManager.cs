@@ -124,12 +124,15 @@ public class GameBackgroundManager : MonoBehaviour
     private CollapseArrowGraphic _infoArrow;
     // 2026-12-11：緞帶拿掉了。這一塊現在只是一個空的容器，字直接寫在紙卡上。
     private RectTransform _difficultyGroup;
+    private RawImage _difficultyCloth;
+    private RawImage _difficultyPlate;
     private TextMeshProUGUI _difficultyName;
     private TextMeshProUGUI _difficultyLevel;
+    private TextMeshProUGUI _difficultyNameShade;
+    private TextMeshProUGUI _difficultyLevelShade;
     private Canvas _classicalSongInfoOverlay;
-    private RectTransform _songProgressKnob;
+    private ProgressGlowBar _songProgressGlow;
     private TextMeshProUGUI _songProgressTime;
-    private static Sprite _songProgressKnobSprite;
     // These HUD elements are detached to the root canvas for foreground sorting.
     // They therefore need an explicit presentation state when gameplayRoot is hidden.
     private bool _gameplayHudPresentationVisible = true;
@@ -385,10 +388,14 @@ public class GameBackgroundManager : MonoBehaviour
         // 而且卡與卡之間的縫在一個本來就很擠的角落裡只是更磎。一張長卡、內部靠間
         // 距分區，讀起來安靜得多。
         //
-        // 版面：左上暫停鍵 → 曲名 → 作者 → 難度牌，右邊一塊封面，底下一條進度。
+        // 版面：上排是暫停鍵、收合鍵、難度，接著曲名 → 作者 → 進度，右邊一塊封面。
         // 右緣守在 552：再寬就侵到軌道上（舊的 650 就是這樣壞的）。
+        //
+        // **高度是 200 不是 264。** 難度原本是一塊 206x60 的緞帶，自己佔一層；
+        // 2026-12-12 它搬到上排兩顆鍵旁邊之後那一層就空了，進度條往上提，卡跟著
+        // 收矮。200 不能再少：曲繪框最高 176，上下各留 12。
         _classicalSongInfoPanel = MakeInfoCard(overlayObject.transform, "ClassicalSongInfoPanel",
-            new Vector2(40f, -28f), new Vector2(512f, 264f), true);
+            new Vector2(40f, -28f), CardSize, true);
 
         // 內容包一層：收合就是把這一層關掉，兩顆鍵留在卡上。
         //
@@ -400,7 +407,7 @@ public class GameBackgroundManager : MonoBehaviour
         _infoBody.SetParent(_classicalSongInfoPanel, false);
         _infoBody.anchorMin = _infoBody.anchorMax = _infoBody.pivot = new Vector2(0f, 1f);
         _infoBody.anchoredPosition = Vector2.zero;
-        _infoBody.sizeDelta = new Vector2(512f, 264f);
+        _infoBody.sizeDelta = CardSize;
 
         _difficultyFrame = DifficultyFrameGraphic.Attach(_classicalSongInfoPanel, 11f);
         ApplyDifficultyTheme(gameplayDifficultyText != null ? gameplayDifficultyText.text : null);
@@ -546,14 +553,15 @@ public class GameBackgroundManager : MonoBehaviour
 
     private void EnsureSongProgressBar()
     {
-        if (_infoBody == null || _songProgressKnob != null) return;
+        if (_infoBody == null || _songProgressGlow != null) return;
 
         GameObject barObject = new GameObject("SongProgressBar", typeof(RectTransform));
         barObject.layer = 5;
         RectTransform barRect = barObject.GetComponent<RectTransform>();
         barRect.SetParent(_infoBody, false);
-        // 時間在難度牌**底下**：兩個都是「現在這局」的資訊，縱著排才是一組。
-        SetPanelRect(barRect, new Vector2(14f, -208f), new Vector2(298f, 46f));
+        // 難度搬到上排之後，原本那一層（-142）空出來，進度條接上去。放在最後
+        // 一層：它是這張卡上唯一一直在動的東西，墊在底下才不會把上面的字搶走。
+        SetPanelRect(barRect, new Vector2(14f, -142f), new Vector2(298f, 46f));
 
         GameObject timeObject = new GameObject("SongProgressTime", typeof(RectTransform),
             typeof(CanvasRenderer), typeof(TextMeshProUGUI));
@@ -573,62 +581,21 @@ public class GameBackgroundManager : MonoBehaviour
         _songProgressTime.color = new Color(0.20f, 0.12f, 0.075f, 1f);
         _songProgressTime.raycastTarget = false;
 
-        GameObject lineObject = new GameObject("ProgressLine", typeof(RectTransform),
-            typeof(CanvasRenderer), typeof(Image));
-        lineObject.layer = 5;
-        RectTransform lineRect = lineObject.GetComponent<RectTransform>();
-        lineRect.SetParent(barRect, false);
-        lineRect.anchorMin = new Vector2(0.04f, 0.20f);
-        lineRect.anchorMax = new Vector2(0.96f, 0.20f);
-        lineRect.pivot = new Vector2(0.5f, 0.5f);
-        lineRect.sizeDelta = new Vector2(0f, 3f);
-        lineObject.GetComponent<Image>().color = new Color(0.82f, 0.65f, 0.31f, 0.95f);
-        lineObject.GetComponent<Image>().raycastTarget = false;
-
-        GameObject knobObject = new GameObject("ProgressKnob", typeof(RectTransform),
-            typeof(CanvasRenderer), typeof(Image));
-        knobObject.layer = 5;
-        _songProgressKnob = knobObject.GetComponent<RectTransform>();
-        _songProgressKnob.SetParent(barRect, false);
-        _songProgressKnob.anchorMin = _songProgressKnob.anchorMax = new Vector2(0.04f, 0.20f);
-        _songProgressKnob.pivot = new Vector2(0.5f, 0.5f);
-        _songProgressKnob.sizeDelta = new Vector2(15f, 15f);
-        _songProgressKnob.anchoredPosition = Vector2.zero;
-        Image knobImage = knobObject.GetComponent<Image>();
-        knobImage.sprite = GetSongProgressKnobSprite();
-        knobImage.color = new Color(0.33f, 0.72f, 1f, 1f);
-        knobImage.raycastTarget = false;
+        GameObject glowObject = new GameObject("ProgressGlow", typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(ProgressGlowBar));
+        glowObject.layer = 5;
+        RectTransform glowRect = glowObject.GetComponent<RectTransform>();
+        glowRect.SetParent(barRect, false);
+        glowRect.anchorMin = new Vector2(0.04f, 0.02f);
+        glowRect.anchorMax = new Vector2(0.96f, 0.44f);
+        glowRect.offsetMin = glowRect.offsetMax = Vector2.zero;
+        _songProgressGlow = glowObject.GetComponent<ProgressGlowBar>();
+        _songProgressGlow.raycastTarget = false;
     }
 
-    private static Sprite GetSongProgressKnobSprite()
-    {
-        if (_songProgressKnobSprite != null) return _songProgressKnobSprite;
-        const int size = 32;
-        Texture2D texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
-        {
-            name = "SongProgressKnobTexture",
-            hideFlags = HideFlags.HideAndDontSave,
-            filterMode = FilterMode.Bilinear
-        };
-        Color[] pixels = new Color[size * size];
-        float center = (size - 1) * 0.5f;
-        float radius = center - 1f;
-        for (int y = 0; y < size; y++)
-        {
-            for (int x = 0; x < size; x++)
-            {
-                float distance = Vector2.Distance(new Vector2(x, y), new Vector2(center, center));
-                float alpha = Mathf.Clamp01(radius + 0.8f - distance);
-                pixels[y * size + x] = new Color(1f, 1f, 1f, alpha);
-            }
-        }
-        texture.SetPixels(pixels);
-        texture.Apply(false, true);
-        _songProgressKnobSprite = Sprite.Create(texture, new Rect(0f, 0f, size, size),
-            new Vector2(0.5f, 0.5f), 100f);
-        _songProgressKnobSprite.name = "SongProgressKnobSprite";
-        return _songProgressKnobSprite;
-    }
+
+    /// <summary>展開時的卡片尺寸。三個地方要同一個值：紙、Body、收合還原。</summary>
+    private static readonly Vector2 CardSize = new Vector2(512f, 200f);
 
     /// <summary>Longest edge of the framed thumbnail, mount included.</summary>
     private const float CoverFrameLongEdge = 176f;
@@ -815,7 +782,7 @@ public class GameBackgroundManager : MonoBehaviour
         {
             // 兩顆鍵在 (14,-12) 和 (62,-12)、各 44 寬，所以收起來只要 120x68。
             _classicalSongInfoPanel.sizeDelta = collapsed
-                ? new Vector2(120f, 68f) : new Vector2(512f, 264f);
+                ? new Vector2(120f, 68f) : CardSize;
         }
         // 裝飾框是卡的**兄弟**，尺寸在 Attach 的那一刻就固定了 —— 卡縮了它不會
         // 跟，所以收起來之後會留一圈框在原地。兩顆鍵外面再套一圈難度色的框也沒意義，
@@ -848,7 +815,15 @@ public class GameBackgroundManager : MonoBehaviour
         groupObject.layer = 5;
         _difficultyGroup = groupObject.GetComponent<RectTransform>();
         _difficultyGroup.SetParent(card, false);
-        SetPanelRect(_difficultyGroup, new Vector2(14f, -142f), new Vector2(206f, 60f));
+        // 上排，兩顆鍵的右邊（暫停 14..60、收合 62..106）。
+        //
+        // **y 是 -24 不是 -12。** 兩顆鍵的格子是 -12..-58，中線在 -35；而
+        // BaselineLeft 把基線放在框的垂直中線，字的量體全在基線**上方**，照框
+        // 中線對齊會整行偏高半個大寫。要讓字的量體落在 -35，基線得在
+        // -35 − 24/2 = -47，也就是這個 46 高的框要從 -24 開始。
+        SetPanelRect(_difficultyGroup, new Vector2(118f, -24f), new Vector2(190f, 46f));
+
+        BuildDifficultyPlate();
 
         // **兩段同點數。** 書寫體的字腔比碑刻體小很多（Playball 的 x 高只有
         // 0.40 em），同一個點數看起來會小一截 —— 第一版照 x 高換算成 24，結果
@@ -856,15 +831,105 @@ public class GameBackgroundManager : MonoBehaviour
         // 大寫高剛好對上（Playball 0.706 em = 24.0，Cinzel 0.70 em = 23.8），
         // 讀起來才是同一行寫出來的字。最長的 Beginner 在 34pt 墨跡寬 109，
         // 加上縫和兩位數的等級是 147，還在這一格的 206 裡面。
+        //
+        // 燙金要有一層影子才坐得住綢面。**影子只能另開一層文字**：TMP 的
+        // underlay 在 fontMaterial 上，而這裡的字型是動態圖集，一碰材質就把
+        // _MainTex 釘在第 0 張，中日韓溢到第二張的字會畫成別的字。
+        _difficultyNameShade = MakeBadgeLabel(_difficultyGroup, "NameShade", 34f,
+            TextAlignmentOptions.BaselineLeft, 15f, 0f, true);
+        SetPanelRect(_difficultyNameShade.rectTransform,
+            new Vector2(DifficultyTextLeft + GiltShadow.x, DifficultyLineTop + GiltShadow.y),
+            new Vector2(150f, 52f));
+        _difficultyLevelShade = MakeBadgeLabel(_difficultyGroup, "LevelShade", 34f,
+            TextAlignmentOptions.BaselineLeft, 22f, 0f, false);
+        SetPanelRect(_difficultyLevelShade.rectTransform,
+            new Vector2(DifficultyTextLeft + GiltShadow.x, DifficultyLineTop + GiltShadow.y),
+            new Vector2(60f, 52f));
+
         _difficultyName = MakeBadgeLabel(_difficultyGroup, "Name", 34f,
             TextAlignmentOptions.BaselineLeft, 15f, 0f, true);
-        SetPanelRect(_difficultyName.rectTransform, new Vector2(0f, -4f), new Vector2(150f, 52f));
+        SetPanelRect(_difficultyName.rectTransform,
+            new Vector2(DifficultyTextLeft, DifficultyLineTop), new Vector2(150f, 52f));
 
         // 等級：這張卡上唯一一眼就要讀到的數字。
         _difficultyLevel = MakeBadgeLabel(_difficultyGroup, "Level", 34f,
             TextAlignmentOptions.BaselineLeft, 22f, 0f, false);
-        SetPanelRect(_difficultyLevel.rectTransform, new Vector2(0f, -4f), new Vector2(60f, 52f));
+        SetPanelRect(_difficultyLevel.rectTransform,
+            new Vector2(DifficultyTextLeft, DifficultyLineTop), new Vector2(60f, 52f));
     }
+
+    /// <summary>難度那一行底下的黃銅護片：兩張烘好的貼圖疊起來。</summary>
+    /// <remarks>
+    /// 形狀是書本邊上那種防撞的護片（上底長、下底短的梯形，兩端各一顆鉚釘），
+    /// 中間凹下去一塊嵌綢標。貼圖是離線烘的，產生器在
+    /// <c>tools/bake_difficulty_plate.py</c>，那裡寫了為什麼金屬得靠反射環境、
+    /// 牌面為什麼要有一點鼓起、布為什麼得真的織出來。
+    ///
+    /// **綢只有一張，是中性灰，執行期乘上難度色。** 0.30 灰 × 難度色 × 光，等於
+    /// 直接拿「難度色 × 0.30」當 albedo 去算漫射，所以主要那一項是精確的；代價
+    /// 是光澤也跟著被染色（真絲的光澤有一部分是白的）。四個難度色都看過，差別
+    /// 看不出來，不值得為它多烘三張。
+    ///
+    /// 貼圖載不到就整塊不蓋，字退回紙上的墨色（見 <see cref="ApplyDifficultyTheme"/>）。
+    /// 少一塊裝飾可以，金色的字落在米色紙上就真的讀不到了。
+    /// </remarks>
+    private void BuildDifficultyPlate()
+    {
+        LoadPlateTextures();
+        if (_plateFrameTexture == null || _plateClothTexture == null) return;
+
+        // 貼圖的畫布比牌子本體每邊多 PlatePad（留給烘進去的投影）。
+        // 本體是 -9..-61，比兩顆鍵那一列（-12..-58）上下各多 2～3：護片本來就該
+        // 比它旁邊的鍵大一點。高度不能照鍵的 46 —— 凹場要裝得下 34pt 的一行字，
+        // 連下伸算進去是 34.2，46 的牌子扣掉兩道凹緣只剩 32.8（見烘貼圖的腳本）。
+        // 下緣 -61 加上烘進去的投影到 -67，曲名的框從 -66 開始，那一點點柔影落在
+        // 框的最上緣、字又是垂直置中的，看不出來。
+        // 這一組的框從 -24 起算，所以本體上緣在組內 +15，貼圖上緣再往上 PlatePad。
+        Vector2 size = new Vector2(PlateWidth + PlatePad * 2f, PlateHeight + PlatePad * 2f);
+        Vector2 at = new Vector2(-PlatePad, PlateTopInGroup + PlatePad);
+
+        _difficultyCloth = MakePlateLayer("Silk", _plateClothTexture, at, size);
+        _difficultyPlate = MakePlateLayer("Brass", _plateFrameTexture, at, size);
+    }
+
+    private RawImage MakePlateLayer(string name, Texture2D texture, Vector2 at, Vector2 size)
+    {
+        GameObject layer = new GameObject(name, typeof(RectTransform),
+            typeof(CanvasRenderer), typeof(RawImage));
+        layer.layer = 5;
+        RawImage image = layer.GetComponent<RawImage>();
+        image.rectTransform.SetParent(_difficultyGroup, false);
+        image.texture = texture;
+        image.raycastTarget = false;
+        SetPanelRect(image.rectTransform, at, size);
+        return image;
+    }
+
+    private static void LoadPlateTextures()
+    {
+        if (_plateTexturesLoaded) return;
+        _plateTexturesLoaded = true;
+        _plateFrameTexture = Resources.Load<Texture2D>("UI/DifficultyPlateFrame");
+        _plateClothTexture = Resources.Load<Texture2D>("UI/DifficultyPlateCloth");
+    }
+
+    private static Texture2D _plateFrameTexture;
+    private static Texture2D _plateClothTexture;
+    private static bool _plateTexturesLoaded;
+
+    /// <summary>護片本體的大小，和貼圖四周留的邊。要跟 bake_difficulty_plate.py 一致。</summary>
+    private const float PlateWidth = 190f;
+    private const float PlateHeight = 52f;
+    private const float PlatePad = 6f;
+    private const float PlateTopInGroup = 15f;
+
+    /// <summary>燙金底下那層影子的位移。右下一格，和環境裡主光的方向一致。</summary>
+    private static readonly Vector2 GiltShadow = new Vector2(1f, -1f);
+
+    /// <summary>燙金的上下兩色。一個字元只有四個頂點，所以漸層只能是直線的。</summary>
+    private static readonly Color GiltTop = new Color(0.97f, 0.87f, 0.55f, 1f);
+    private static readonly Color GiltBottom = new Color(0.72f, 0.50f, 0.18f, 1f);
+    private static readonly Color GiltShade = new Color(0.16f, 0.10f, 0.03f, 0.75f);
 
     private static TextMeshProUGUI MakeBadgeLabel(RectTransform parent, string name,
         float size, TextAlignmentOptions alignment, float minSize, float spacing, bool script)
@@ -1053,13 +1118,9 @@ public class GameBackgroundManager : MonoBehaviour
         float progress = finishMs > 0.0
             ? Mathf.Clamp01((float)(elapsedMs / finishMs))
             : 0f;
-        if (_songProgressKnob != null)
-        {
-            float anchorX = Mathf.Lerp(0.04f, 0.96f, progress);
-            _songProgressKnob.anchorMin = _songProgressKnob.anchorMax =
-                new Vector2(anchorX, 0.20f);
-            _songProgressKnob.anchoredPosition = Vector2.zero;
-        }
+        // 這裡每一幀都設，但網格只有走到下一個像素才重建（守衛在
+        // ProgressGlowBar.Progress 裡）。
+        if (_songProgressGlow != null) _songProgressGlow.Progress = progress;
 
         // 顯示的是整秒，所以一秒才會變一次 —— 但這個函式每一幀都跑。沒有這道
         // 守衛的話，每一幀都會配一個新字串出來丟掉（TMP 的 text setter 自己會比
@@ -1475,6 +1536,11 @@ public class GameBackgroundManager : MonoBehaviour
         Color ink = PaperInk(theme);
         if (gameplayDifficultyText != null) gameplayDifficultyText.color = ink;
 
+        // 綢標染難度色。護片在的時候字改成燙金，難度色由布承擔；護片沒載到才
+        // 退回紙上的墨色。**不能兩邊都用金色**：金字落在米色紙上只有 1.3:1。
+        bool plated = _difficultyPlate != null && _difficultyCloth != null;
+        if (plated) _difficultyCloth.color = theme;
+
         // 難度牌：整塊上色，名稱和等級都是白的。
         //
         // 名稱剖不出來的時候留空而不是填 caption：caption 可能是「Lv. 16~8」
@@ -1482,21 +1548,45 @@ public class GameBackgroundManager : MonoBehaviour
         //
         // 換字要跟著重挑字型：難度名是譜面自己寫的字，可能是日文（<c>ApplyContentFont</c>
         // 按**內容**挑，不是按介面語言）。選曲畫面那條書籤就是這樣做的。
+        string shownName = TitleCase(parsedName);
+        string shownLevel = _difficultyThemeLevel > 0
+            ? _difficultyThemeLevel.ToString() : string.Empty;
+
         if (_difficultyName != null)
         {
             // **不再轉成全大寫。** 書寫體的大寫是裝飾性的起筆，一整串全大寫
             // （MASTER）在銅版體裡幾乎認不出字母，首字大寫才是它本來要寫的樣子。
-            _difficultyName.text = TitleCase(parsedName);
-            _difficultyName.color = ink;
+            _difficultyName.text = shownName;
             ClassicalBookUITheme.ApplyScriptFont(_difficultyName);
+            PaintGilt(_difficultyName, plated, ink);
         }
         if (_difficultyLevel != null)
         {
-            _difficultyLevel.text = _difficultyThemeLevel > 0
-                ? _difficultyThemeLevel.ToString() : string.Empty;
-            _difficultyLevel.color = ink;
+            _difficultyLevel.text = shownLevel;
+            PaintGilt(_difficultyLevel, plated, ink);
+        }
+        if (_difficultyNameShade != null)
+        {
+            _difficultyNameShade.text = shownName;
+            ClassicalBookUITheme.ApplyScriptFont(_difficultyNameShade);
+            _difficultyNameShade.enableVertexGradient = false;
+            _difficultyNameShade.color = GiltShade;
+            _difficultyNameShade.gameObject.SetActive(plated);
+        }
+        if (_difficultyLevelShade != null)
+        {
+            _difficultyLevelShade.text = shownLevel;
+            _difficultyLevelShade.enableVertexGradient = false;
+            _difficultyLevelShade.color = GiltShade;
+            _difficultyLevelShade.gameObject.SetActive(plated);
         }
         PackDifficultyLine();
+
+        // 沒有難度可寫的時候（還沒選、或剖不出來）整塊收掉。一塊空的銅牌比
+        // 沒有牌更奇怪，而且它會擋住曲繪左邊那一條。
+        bool anything = !string.IsNullOrEmpty(shownName) || !string.IsNullOrEmpty(shownLevel);
+        if (_difficultyPlate != null) _difficultyPlate.gameObject.SetActive(anything);
+        if (_difficultyCloth != null) _difficultyCloth.gameObject.SetActive(anything);
 
         if (_difficultyFrame != null)
         {
@@ -1541,13 +1631,66 @@ public class GameBackgroundManager : MonoBehaviour
                 right = _difficultyName.preferredWidth + _difficultyName.fontSize * 0.30f;
         }
 
+        // **量到的 right 是名字框自己的座標**（characterInfo 以該框的左緣為原點），
+        // 而等級框的 x 是組內座標，所以要把名字框的左界加回去。
+        float levelX = DifficultyTextLeft + right + DifficultyLineGap;
+
         Vector2 at = _difficultyLevel.rectTransform.anchoredPosition;
-        _difficultyLevel.rectTransform.anchoredPosition =
-            new Vector2(right + DifficultyLineGap, at.y);
+        _difficultyLevel.rectTransform.anchoredPosition = new Vector2(levelX, at.y);
+
+        // 影子那一層的 x 是算出來的，不能照抄：它和本體差一個 GiltShadow.x。
+        if (_difficultyLevelShade != null)
+        {
+            Vector2 shade = _difficultyLevelShade.rectTransform.anchoredPosition;
+            _difficultyLevelShade.rectTransform.anchoredPosition =
+                new Vector2(levelX + GiltShadow.x, shade.y);
+        }
+    }
+
+    /// <summary>
+    /// 把一段字塗成燙金，或在沒有護片的時候退回紙上的墨色。
+    /// </summary>
+    /// <remarks>
+    /// 金色只能走**頂點漸層**，不能動 fontMaterial。這裡的字型是動態圖集，
+    /// 一碰材質就會把 _MainTex 釘在第 0 張圖集上，溢到第二張的字會畫成別的字。
+    /// 一個字元只有四個頂點，所以漸層畫得出來的只有直線 —— 剛好燙金要的就是
+    /// 上亮下暗一條直線。
+    /// </remarks>
+    private static void PaintGilt(TextMeshProUGUI label, bool gilt, Color ink)
+    {
+        if (label == null) return;
+        label.enableVertexGradient = gilt;
+        if (gilt)
+        {
+            label.color = Color.white;
+            label.colorGradient = new VertexGradient(GiltTop, GiltTop, GiltBottom, GiltBottom);
+        }
+        else
+        {
+            label.color = ink;
+        }
     }
 
     /// <summary>名字和等級之間留的縫。書寫體的出鋒已經扣掉了，這是純粹的字距。</summary>
     private const float DifficultyLineGap = 8f;
+
+    /// <summary>
+    /// 難度那兩段字的框頂在組內的 y。基線＝框頂 − 框高/2（BaselineLeft 把基線放在
+    /// 框的垂直中線），所以 8 − 26 = −18，在卡片上是 −42；牌子上緣 −9、凹場上緣
+    /// −15.6，34pt 的大寫高 24.0 往上到 −18，下伸 10.2 往下到 −52.2，凹場下緣 −54.4。
+    /// 上下各剩 2.3。**這個值不能照框的中線猜**：舊的 −4 會把基線放到 −54，比兩顆
+    /// 鍵的中線低 7，牌子一蓋上去字就壓在下面那道凹緣上。
+    /// </summary>
+    private const float DifficultyLineTop = 8f;
+
+    /// <summary>
+    /// 難度那兩段字的左界（組內 x，也就是離牌子左緣多遠）。
+    /// 凹場左右各內縮 11（兩端要留出放鉚釘的耳），斜邊在中線又收掉 4.25，
+    /// 所以綢面是從 15.25 開始的；字從 20 起跑，留 4.75 的邊。
+    /// 最長的 Beginner 在 34pt 連等級是 147 寬，到 167 為止，綢面右緣在 174.75。
+    /// **不可以留 0**：0 是牌子的最左緣，字會直接壓在黃銅框上。
+    /// </summary>
+    private const float DifficultyTextLeft = 20f;
 
     /// <summary>首字大寫、其餘小寫。非拉丁的難度名原樣送回去。</summary>
     private static string TitleCase(string value)
